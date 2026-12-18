@@ -9,6 +9,7 @@ import {
 } from './core/util.js';
 import { FILTERS, fullQuad } from './cv/pipeline.js';
 import { createPageFromPhoto, detectPageCorners, processStoredPage, drawToCanvas } from './core/processor.js';
+import { evaluateQuad, quadMaxDeviation, isMarginalQuad } from './core/quad-guard.js';
 import { icon, FILTER_ICONS } from './ui/icons.js';
 import { toast, openSheet, confirmDialog, promptDialog } from './ui/dom.js';
 import { CameraScanner } from './ui/camera.js';
@@ -18,7 +19,7 @@ import { exportPdf, exportImages } from './export/exporter.js';
 
 /* ------------------------------------------------------------------ state */
 
-const APP_VERSION = '1.4.0';
+const APP_VERSION = '1.5.0';
 const LS_SETTINGS = 'ds.settings';
 const STAGE_TEXT = {
   warp: 'stageWarp', trim: 'stageTrim', enhance: 'stageEnhance',
@@ -113,38 +114,10 @@ async function makeThumbFromBlob(blob, maxSize = 148) {
   }
 }
 
-/** Shoelace area of a quad (absolute). */
-function quadAreaPx(q) {
-  let a = 0;
-  for (let i = 0; i < q.length; i++) {
-    const p = q[i], n = q[(i + 1) % q.length];
-    a += p.x * n.y - n.x * p.y;
-  }
-  return Math.abs(a) / 2;
-}
-
-/** Largest corner displacement between two quads, relative to the image diagonal. */
-function quadMaxDeviation(a, b, w, h) {
-  const diag = Math.hypot(w, h) || 1;
-  let m = 0;
-  for (let i = 0; i < 4; i++) m = Math.max(m, Math.hypot(a[i].x - b[i].x, a[i].y - b[i].y) / diag);
-  return m;
-}
-
-/** Reject quads that fly far outside the photo (extrapolation gone wild). */
-function quadCornersSane(q, w, h, slack = 0.25) {
-  for (const p of q) {
-    if (!Number.isFinite(p.x) || !Number.isFinite(p.y)) return false;
-    if (p.x < -slack * w || p.x > (1 + slack) * w || p.y < -slack * h || p.y > (1 + slack) * h) return false;
-  }
-  return true;
-}
-
-/** Area of the quad after clamping its corners into the image bounds. */
-function quadClampedArea(q, w, h) {
-  const c = q.map((p) => ({ x: Math.max(0, Math.min(w, p.x)), y: Math.max(0, Math.min(h, p.y)) }));
-  return quadAreaPx(c);
-}
+const HINT_MAX_AGE_MS = 1500;
+const QUAD_GUARD_OPTS = {
+  slackX: 0.16, slackY: 0.16, minAreaRatio: 0.02, minSideDiagRatio: 0.06,
+};
 
 /**
  * Decode a photo, store the original, detect corners and append a page to doc.
@@ -152,6 +125,10 @@ function quadClampedArea(q, w, h) {
  * the captured blob's pixel space by the scanner. What the user saw inside the
  * yellow box is the primary crop; the still-image detector only overrides it
  * when it agrees (then its sub-pixel accuracy is used as a refinement).
+ *
+ * Any geometrically unsafe / stale / strongly conflicting result degrades to
+ * a conservative full-frame page with `cropSuspect` set, so the editor prompts
+ * for a manual crop instead of showing a wildly warped image.
  */
 async function addPhotoToDoc(doc, blob, hint = null) {
   const autoCrop = state.settings.camAutoCrop !== false;
@@ -163,32 +140,72 @@ async function addPhotoToDoc(doc, blob, hint = null) {
     textCrop: true,
   });
   if (autoCrop) {
-    const stillQuad = page.detected && page.corners && page.corners.length === 4 ? page.corners : null;
+    const W = page.srcW, H = page.srcH;
+    const rawStill = page.detected && page.corners && page.corners.length === 4 ? page.corners : null;
     const stillConf = page.detConfidence || 0;
-    let hintQuad = null;
+    const stillEval = rawStill
+      ? evaluateQuad(rawStill, W, H, { ...QUAD_GUARD_OPTS, slackX: 0.15, slackY: 0.15 })
+      : null;
+
+    let hintEval = null;
     if (hint && hint.quad && hint.quad.length === 4 && hint.videoW > 0 && hint.videoH > 0) {
-      const srcAspect = page.srcW / page.srcH;
+      const srcAspect = W / H;
       const vidAspect = hint.videoW / hint.videoH;
-      if (Math.abs(srcAspect - vidAspect) / vidAspect < 0.04) {
-        const kx = page.srcW / hint.videoW, ky = page.srcH / hint.videoH;
-        const quad = hint.quad.map((p) => ({ x: Math.round(p.x * kx), y: Math.round(p.y * ky) }));
-        // Zoomed captures can extrapolate corners well outside the cropped
-        // image (the page ran past the crop) — judge the visible part instead.
-        if (quadClampedArea(quad, page.srcW, page.srcH) >= page.srcW * page.srcH * 0.05
-            && quadCornersSane(quad, page.srcW, page.srcH, 0.6)) hintQuad = quad;
+      const ageOk = !Number.isFinite(hint.ageMs) || hint.ageMs <= HINT_MAX_AGE_MS;
+      if (ageOk && Math.abs(srcAspect - vidAspect) / vidAspect < 0.04) {
+        const kx = W / hint.videoW, ky = H / hint.videoH;
+        const mapped = hint.quad.map((p) => ({ x: Math.round(p.x * kx), y: Math.round(p.y * ky) }));
+        hintEval = evaluateQuad(mapped, W, H, QUAD_GUARD_OPTS);
+        if (!hintEval.ok) hintEval = null;
       }
     }
+
     let use = null;
-    if (hintQuad && stillQuad) {
-      const dev = quadMaxDeviation(stillQuad, hintQuad, page.srcW, page.srcH);
+    let suspect = false;
+    const reasons = [];
+
+    if (hintEval && stillEval && stillEval.ok) {
+      const hintQ = hintEval.quad;
+      const stillQ = stillEval.quad;
+      const dev = quadMaxDeviation(stillQ, hintQ, W, H);
       // Agreeing still detection is a refinement of the live quad; a wildly
       // different still quad is ignored — the live box is what the user framed.
-      if (dev <= 0.045 || (stillConf >= 0.85 && dev <= 0.08)) use = stillQuad;
-      else use = hintQuad;
-    } else if (hintQuad) use = hintQuad;
-    else if (stillQuad && quadClampedArea(stillQuad, page.srcW, page.srcH) >= page.srcW * page.srcH * 0.05) use = stillQuad;
-    if (use) { page.corners = use; page.detected = true; }
-    else { page.corners = null; page.detected = false; }
+      if (dev <= 0.045 || (stillConf >= 0.85 && dev <= 0.08)) {
+        use = stillQ;
+      } else {
+        use = hintQ;
+        if (dev > 0.08) { suspect = true; reasons.push('live-still-disagreement'); }
+      }
+      if (isMarginalQuad(hintEval, hint.confidence || 0)
+          || isMarginalQuad(stillEval, stillConf)) suspect = true;
+    } else if (hintEval) {
+      use = hintEval.quad;
+      if (isMarginalQuad(hintEval, hint.confidence || 0)) suspect = true;
+      if (stillEval && !stillEval.ok) reasons.push(`still:${stillEval.reasons.join('|')}`);
+    } else if (stillEval && stillEval.ok) {
+      use = stillEval.quad;
+      if (isMarginalQuad(stillEval, stillConf)) suspect = true;
+      if (hint) reasons.push('live-untrusted-or-stale');
+    } else {
+      reasons.push('no-valid-quad');
+      if (hintEval === null && hint) reasons.push('hint-rejected');
+      if (stillEval && !stillEval.ok) reasons.push(`still:${stillEval.reasons.join('|')}`);
+    }
+
+    if (use) {
+      page.corners = use;
+      page.detected = true;
+      page.cornersManual = false;
+      page.cropSuspect = suspect;
+      page.cropGuardReasons = reasons;
+    } else {
+      // Keep the full photo rather than applying an unsafe perspective warp.
+      page.corners = null;
+      page.detected = false;
+      page.cornersManual = false;
+      page.cropSuspect = true;
+      page.cropGuardReasons = reasons;
+    }
   }
   const origBlob = page._sourceBlob;
   delete page._sourceBlob;
@@ -442,6 +459,9 @@ function editorHtml(doc, idx) {
   const autoCropOn = page.autoCrop !== false;
   const textCropOn = page.textCrop !== false;
   const showTextCrop = !isArchival(page.filter);
+  const cropReview = autoCropOn && page.cropSuspect;
+  const hasQuad = page.corners && page.corners.length === 4;
+  const cropReviewText = hasQuad ? t('editorCropSuspect') : t('editorCropMissing');
   return `
     <section class="view view-editor">
       <header class="topbar">
@@ -457,6 +477,12 @@ function editorHtml(doc, idx) {
           ${page.outW ? `<span class="meta-text">${escapeHtml(t('dpiLabel', { w: page.outW, h: page.outH, dpi: Math.round(page.dpi || 0) }))}</span>` : ''}
           ${isArchival(page.filter) ? `<span class="meta-tag">${icon('archive', 12)}${escapeHtml(t('filterArchivalTag'))}</span>` : ''}
         </div>
+        ${cropReview ? `
+        <button class="crop-review-bar" data-act="editor-crop" type="button">
+          <span class="crop-review-ic">${icon('crop', 18)}</span>
+          <span class="crop-review-text"><b>${escapeHtml(t('editorCropReviewTitle'))}</b><small>${escapeHtml(cropReviewText)}</small></span>
+          ${icon('chevronRight', 20)}
+        </button>` : ''}
         <div class="preview-wrap">
           <img class="preview-img" alt="" draggable="false">
           <div class="preview-busy" hidden><span class="spinner"></span><span class="preview-busy-text">${escapeHtml(t('loading'))}</span></div>
@@ -464,7 +490,7 @@ function editorHtml(doc, idx) {
         <div class="filter-strip" role="tablist">${filters}</div>
         <p class="filter-desc">${escapeHtml(filterDesc(page.filter))}</p>
         <div class="action-row">
-          <button class="act-chip" data-act="editor-crop">${icon('crop', 18)}<span>${escapeHtml(t('editorAdjust'))}</span></button>
+          <button class="act-chip ${cropReview ? 'needs-review' : ''}" data-act="editor-crop">${icon('crop', 18)}<span>${escapeHtml(t('editorAdjust'))}</span></button>
           <button class="act-chip toggle ${autoCropOn ? 'on' : ''}" data-act="editor-autocrop" aria-pressed="${autoCropOn}">${icon('scanLine', 18)}<span>${escapeHtml(t('editorAutoCrop'))}</span></button>
           ${showTextCrop ? `<button class="act-chip toggle ${textCropOn ? 'on' : ''}" data-act="editor-textcrop" aria-pressed="${textCropOn}" title="${escapeHtml(t('editorTextCropHint'))}">${icon('fileText', 18)}<span>${escapeHtml(t('editorTextCrop'))}</span></button>` : ''}
           <button class="act-chip" data-act="editor-rotate">${icon('rotateCw', 18)}<span>${escapeHtml(t('editorRotate'))}</span></button>
@@ -543,6 +569,20 @@ async function renderEditorRoute(docId, seq = state.routeSeq) {
   if (!doc || !doc.pages.length) { goHome(); return; }
   state.doc = doc;
   state.pageIndex = Math.max(0, Math.min(doc.pages.length - 1, state.pageIndex));
+  let guardChanged = false;
+  for (const p of doc.pages) {
+    if (p.autoCrop === false || p.cornersManual || !p.corners || p.corners.length !== 4 || !(p.srcW > 1)) continue;
+    const ev = evaluateQuad(p.corners, p.srcW, p.srcH, {
+      slackX: 0.18, slackY: 0.18, minAreaRatio: 0.02, minSideDiagRatio: 0.06,
+    });
+    if (!ev.ok && !p.cropSuspect) {
+      p.cropSuspect = true;
+      p.cropGuardReasons = ev.reasons;
+      guardChanged = true;
+    }
+  }
+  if (guardChanged) { try { await store.putDoc(doc); } catch (e) { console.warn('[guard migrate]', e); } }
+  if (seq !== state.routeSeq) return;
   refreshEditor();
   const processed = await processPending(doc);
   if (seq !== state.routeSeq) return;
@@ -677,6 +717,9 @@ async function renderCropRoute(docId, index, seq = state.routeSeq) {
       page.corners = corners.map((p) => ({ x: Math.round(p.x), y: Math.round(p.y) }));
       page.detected = true;
       page.autoCrop = true;
+      page.cornersManual = true;
+      page.cropSuspect = false;
+      page.cropGuardReasons = [];
       try { await store.putDoc(doc); } catch (e) { console.warn(e); }
       await nextFrame();
       try {
@@ -1151,6 +1194,9 @@ async function onAppClick(e) {
           page.corners = det.quad.map((p) => ({ x: Math.round(p.x), y: Math.round(p.y) }));
           page.detected = true;
           page.autoCrop = true;
+          page.cornersManual = false;
+          page.cropSuspect = !!det.marginal;
+          page.cropGuardReasons = [];
         } else {
           setEditorBusy(false);
           toast(t('editorNoDetect'));

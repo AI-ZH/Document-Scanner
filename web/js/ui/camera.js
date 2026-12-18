@@ -35,6 +35,7 @@ import { icon, FILTER_ICONS } from './icons.js';
 import { t } from '../core/i18n.js';
 import { escapeHtml } from '../core/util.js';
 import { buildZoomStops, sliderRange, DIGITAL_STOPS, MAX_ZOOM } from '../core/zoom.js';
+import { rankLensCandidates } from '../core/camera-devices.js';
 
 const FRAME_SIDE = 288;            // long side of the frame used for detection
 const DETECT_MS = 320;             // ~3 Hz while tracking (keeps the phone cool)
@@ -115,6 +116,8 @@ export class CameraScanner {
         <div class="cam-grid" aria-hidden="true"><i></i><i></i><i></i><i></i></div>
         <canvas class="cam-overlay"></canvas>
         <div class="cam-flash" aria-hidden="true"></div>
+        <input type="file" accept="image/*" capture="environment" class="sr-only cam-sys-input" hidden>
+        <input type="file" accept="image/*" multiple class="sr-only cam-gal-input" hidden>
         <header class="cam-top">
           <button class="round-btn cam-close" aria-label="${escapeHtml(t('close'))}">${icon('x', 24)}</button>
           <div class="cam-status" id="cam-status">
@@ -128,14 +131,12 @@ export class CameraScanner {
             <div class="cam-fallback-ic">${icon('camera', 34)}</div>
             <h3>${escapeHtml(t('camPermission'))}</h3>
             <p>${escapeHtml(t('camPermissionSub'))}</p>
-            <label class="btn btn-primary btn-block">
-              ${icon('camera', 20)}<span>${escapeHtml(t('camSystemCamera'))}</span>
-              <input type="file" accept="image/*" capture="environment" class="sr-only cam-sys-input">
-            </label>
-            <label class="btn btn-secondary btn-block">
+            <button type="button" class="btn btn-primary btn-block cam-sys-open">
+              ${icon('camera', 20)}<span class="cam-sys-label">${escapeHtml(t('camSystemCamera'))}</span>
+            </button>
+            <button type="button" class="btn btn-secondary btn-block cam-gal-open">
               ${icon('images', 20)}<span>${escapeHtml(t('camChooseGallery'))}</span>
-              <input type="file" accept="image/*" multiple class="sr-only cam-gal-input">
-            </label>
+            </button>
           </div>
         </div>
         <div class="cam-bottom">
@@ -150,6 +151,7 @@ export class CameraScanner {
           <div class="cam-toggles">
             <button class="chip cam-autocrop ${this.autoCrop ? 'on' : ''}" aria-pressed="${this.autoCrop}">${icon('crop', 15)}<span>${escapeHtml(t('camAutoCrop'))}</span></button>
             <button class="chip cam-auto ${this.autoCapture ? 'on' : ''}" aria-pressed="${this.autoCapture}">${icon(this.autoCapture ? 'zap' : 'zapOff', 15)}<span>${escapeHtml(t(this.autoCapture ? 'camAutoOn' : 'camAutoOff'))}</span></button>
+            <button type="button" class="chip cam-external" title="${escapeHtml(t('camSystemCamera'))}">${icon('camera', 15)}<span>${escapeHtml(t('camSystemShort'))}</span></button>
           </div>
           <div class="cam-controls">
             <button class="cam-thumb-btn" aria-label="pages">
@@ -178,6 +180,8 @@ export class CameraScanner {
       done: q('.cam-done-btn'), busy: q('.cam-busy'), close: q('.cam-close'),
       hint: q('.cam-hint'),
       sysInput: q('.cam-sys-input'), galInput: q('.cam-gal-input'),
+      sysOpen: q('.cam-sys-open'), galOpen: q('.cam-gal-open'),
+      externalBtn: q('.cam-external'), sysLabel: q('.cam-sys-label'),
     };
     this.ctx = this.el.overlay.getContext('2d');
   }
@@ -251,6 +255,11 @@ export class CameraScanner {
     };
     el.sysInput.addEventListener('change', () => onPick(el.sysInput));
     el.galInput.addEventListener('change', () => onPick(el.galInput));
+    const openSys = () => { try { el.sysInput.click(); } catch { /* ignore */ } };
+    const openGal = () => { try { el.galInput.click(); } catch { /* ignore */ } };
+    if (el.sysOpen) el.sysOpen.addEventListener('click', openSys);
+    if (el.externalBtn) el.externalBtn.addEventListener('click', openSys);
+    if (el.galOpen) el.galOpen.addEventListener('click', openGal);
     this._onResize = () => { this.lastDrawKey = ''; this._resizeOverlay(); if (this.quad) this._drawOverlay(); };
     window.addEventListener('resize', this._onResize);
     this._onVis = () => {
@@ -654,7 +663,7 @@ export class CameraScanner {
       if (devs.length < 2) return;
       let curId = '';
       try { curId = this.track.getSettings().deviceId || ''; } catch { /* ignore */ }
-      const cands = devs.filter((d) => d.deviceId && d.deviceId !== curId && !/front|user|前置/i.test(d.label || ''));
+      const cands = rankLensCandidates(devs, curId);
       if (!cands.length) return;
       const ref = this._tinyLuma();
       if (!ref) return;
@@ -664,7 +673,7 @@ export class CameraScanner {
         for (const tr of this.stream.getTracks()) { try { tr.stop(); } catch { /* ignore */ } }
       }
       this.stream = null; this.track = null;
-      for (const c of cands.slice(0, 3)) {
+      for (const c of cands.slice(0, 5)) {
         if (!this.wantRunning || this.destroyed || this._pendingCapture) break;
         let st = null;
         try {
@@ -675,7 +684,7 @@ export class CameraScanner {
           const v = this.el.video;
           v.srcObject = st; v.muted = true; v.playsInline = true;
           try { await v.play(); } catch { /* ignore */ }
-          await new Promise((r) => setTimeout(r, 220));
+          await new Promise((r) => setTimeout(r, 280));
           const probe = this._tinyLuma();
           if (probe) {
             const ratio = this._wideRatio(ref, probe);
@@ -911,7 +920,8 @@ export class CameraScanner {
       this.stableFrames = 0;
       this.history = [];
       if (this.misses > 3 && this.quad) { this.quad = null; this._clearOverlay(); }
-      this._setStatus(t('camSearching'), '');
+      if (this.quad) this._setStatus(t('camEdgeUnstable'), 'warn');
+      else this._setStatus(t('camSearching'), '');
     }
   }
 
@@ -961,7 +971,9 @@ export class CameraScanner {
     const r = this._videoRect();
     const pts = this.quad.map((p) => ({ x: r.dx + (p.x / r.vw) * r.dw, y: r.dy + (p.y / r.vh) * r.dh }));
     const stable = this.stableFrames >= STABLE_FRAMES_NEEDED - 1;
-    let key = stable ? 's' : 't';
+    const uncertain = this.misses > 0;
+    const color = uncertain ? '#FF9F0A' : (stable ? COLOR_STABLE : COLOR_TRACK);
+    let key = (uncertain ? 'u' : stable ? 's' : 't');
     for (const p of pts) key += `${Math.round(p.x)},${Math.round(p.y)};`;
     if (key === this.lastDrawKey) return;
     this.lastDrawKey = key;
@@ -973,7 +985,7 @@ export class CameraScanner {
 
     // quad outline — plain stroke, cheap to paint
     ctx.lineWidth = 4 * dpr;
-    ctx.strokeStyle = stable ? COLOR_STABLE : COLOR_TRACK;
+    ctx.strokeStyle = color;
     ctx.beginPath();
     ctx.moveTo(pts[0].x, pts[0].y);
     for (let i = 1; i < 4; i++) ctx.lineTo(pts[i].x, pts[i].y);
@@ -988,7 +1000,7 @@ export class CameraScanner {
       ctx.fillStyle = '#ffffff';
       ctx.fill();
       ctx.lineWidth = 3 * dpr;
-      ctx.strokeStyle = stable ? COLOR_STABLE : COLOR_TRACK;
+      ctx.strokeStyle = color;
       ctx.stroke();
     }
   }
@@ -1034,8 +1046,15 @@ export class CameraScanner {
       if (this.zoomMode === 'hw' && this.activeCam === 'main') await this._flushHwZoom();
       const vw = video.videoWidth, vh = video.videoHeight;
       const digital = this.activeCam === 'main' && this.zoomMode === 'digital' && this.zoom > 1.02;
-      const fresh = this.quad && this.quad.length === 4 && (performance.now() - (this.quadAt || 0) < 2500);
+      const quadAge = this.quadAt ? performance.now() - this.quadAt : Infinity;
+      const fresh = this.quad && this.quad.length === 4 && quadAge < 1500;
       const quadVid = this.autoCrop && fresh ? this.quad.map((p) => ({ x: p.x, y: p.y })) : null;
+      const hintMeta = {
+        live: true,
+        ageMs: Math.round(quadAge),
+        stable: this.stableFrames >= STABLE_FRAMES_NEEDED - 1,
+        confidence: this.quadConfidence || 0,
+      };
 
       // 1. Grab the sharpest available still frame.
       let stillBlob = null;
@@ -1082,7 +1101,7 @@ export class CameraScanner {
         let hint = null;
         if (quadVid) {
           const quad = bmp ? quadVid.map(mapBase) : quadVid.map((p) => ({ x: p.x, y: p.y }));
-          hint = { quad, videoW: baseW, videoH: baseH, live: true, confidence: this.quadConfidence || 0 };
+          hint = { quad, videoW: baseW, videoH: baseH, ...hintMeta };
         }
         this.lastCapture = { w: baseW, h: baseH, zoom: this.zoom, zoomMode: this.zoomMode, mode: this.activeCam === 'wide' ? 'wide' : (this.zoomMode === 'hw' ? 'hw' : 'video'), liveQuad: !!quadVid };
         if (bmp && bmp.close) bmp.close();
@@ -1117,7 +1136,7 @@ export class CameraScanner {
             const q = mapBase(p);
             return { x: (q.x - sx) * kx, y: (q.y - sy) * ky };
           });
-          hint = { quad, videoW: cw, videoH: ch, live: true, confidence: this.quadConfidence || 0 };
+          hint = { quad, videoW: cw, videoH: ch, ...hintMeta };
         }
         if (bmp && bmp.close) bmp.close();
         this.lastCapture = { w: cw, h: ch, zoom: this.zoom, zoomMode: this.zoomMode, mode: 'digital', liveQuad: !!quadVid };
@@ -1159,6 +1178,7 @@ export class CameraScanner {
     const el = this.el;
     if (!this.running) el.statusText.textContent = this.quad ? t('camDetected') : t('camSearching');
     else if (!this.autoCrop) el.statusText.textContent = t('camAutoCropOff');
+    else if (this.quad && this.misses > 0) el.statusText.textContent = t('camEdgeUnstable');
     else if (this.quad) el.statusText.textContent = this.stableFrames >= 2 ? t('camHoldStill') : t('camDetected');
     else el.statusText.textContent = t('camSearching');
     for (const b of el.filterBtns) b.textContent = t(CAM_FILTER_KEYS[b.dataset.camFilter]);
@@ -1169,8 +1189,14 @@ export class CameraScanner {
     el.busy.querySelector('span:last-child').textContent = t('camProcessing');
     el.fallback.querySelector('h3').textContent = t('camPermission');
     el.fallback.querySelector('p').textContent = t('camPermissionSub');
-    el.fallback.querySelector('.cam-sys-input').closest('label').querySelector('span').textContent = t('camSystemCamera');
-    el.fallback.querySelector('.cam-gal-input').closest('label').querySelector('span').textContent = t('camChooseGallery');
+    if (el.sysLabel) el.sysLabel.textContent = t('camSystemCamera');
+    if (el.sysOpen) el.sysOpen.querySelector('span').textContent = t('camSystemCamera');
+    if (el.galOpen) el.galOpen.querySelector('span').textContent = t('camChooseGallery');
+    if (el.externalBtn) {
+      el.externalBtn.setAttribute('title', t('camSystemCamera'));
+      const s = el.externalBtn.querySelector('span');
+      if (s) s.textContent = t('camSystemShort');
+    }
     el.close.setAttribute('aria-label', t('close'));
     el.torch.setAttribute('aria-label', t('camFlash'));
     this._renderZoom();

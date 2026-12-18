@@ -41,6 +41,7 @@ const STRINGS = {
   camPointHint: ['将文档放入取景框', 'Point the camera at a document'],
   camSearching: ['正在寻找文档边缘…', 'Looking for document edges…'],
   camDetected: ['已识别文档边缘', 'Document detected'],
+  camEdgeUnstable: ['边缘不稳定，正在重试…', 'Unstable edges, retrying…'],
   camHoldStill: ['保持稳定，自动拍摄…', 'Hold still, capturing…'],
   camAutoOn: ['自动拍摄：开', 'Auto-capture: on'],
   camAutoOff: ['自动拍摄：关', 'Auto-capture: off'],
@@ -50,6 +51,7 @@ const STRINGS = {
   camPermission: ['无法使用相机', 'Camera unavailable'],
   camPermissionSub: ['请在浏览器设置中允许使用相机，或改用系统相机/相册导入。', 'Allow camera access in your browser settings, or use the system camera / gallery instead.'],
   camSystemCamera: ['调用系统相机拍照', 'Take photo with system camera'],
+  camSystemShort: ['系统相机', 'System cam'],
   camChooseGallery: ['从相册选择', 'Choose from gallery'],
   camNoPages: ['至少扫描 1 页', 'Scan at least one page'],
   camBatchHint: ['连续拍摄多页后点“完成”，自动合并为一个文档', 'Capture several pages, then tap Done to combine them into one document'],
@@ -88,6 +90,9 @@ const STRINGS = {
   editorAnalyzing: ['智能识别边缘…', 'Detecting edges…'],
   editorDetectedCorners: ['已自动识别边缘，可拖动四角微调', 'Edges detected — drag the corners to fine-tune'],
   editorNoDetect: ['未识别到明显边缘，请手动拖动四角', 'No clear edges found — drag the corners manually'],
+  editorCropReviewTitle: ['建议手动确认裁边', 'Review crop edges'],
+  editorCropSuspect: ['自动边缘可能偏移，点此拖动四角校正', 'The auto border may be off. Tap to adjust the corners.'],
+  editorCropMissing: ['未可靠识别纸张边缘，当前保留完整照片；点此手动裁边', 'No reliable border found, so the full photo was kept. Tap to crop manually.'],
 
   // Filters
   filters: {

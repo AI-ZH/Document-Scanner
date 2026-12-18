@@ -6,6 +6,7 @@ import { detectQuad } from '../cv/detect.js';
 import { fullQuad, processPage, isBilevelFilter, dpiForRaster } from '../cv/pipeline.js';
 import { store } from './store.js';
 import { uid, decodeImage, rasterToCanvas, clamp } from './util.js';
+import { evaluateQuad, isMarginalQuad } from './quad-guard.js';
 
 export const MAX_SOURCE_SIDE = 3400; // stored original resolution cap
 
@@ -49,17 +50,17 @@ function detectOnCanvas(canvas, previewSide = 720) {
   pc.width = 0; pc.height = 0;
   const d = detectQuad(raster, { maxSide: 480 });
   if (!d || !(d.confidence > 0.25) || d.source === 'full') return null;
-  // Corners may extrapolate slightly past the frame when the page touches an
-  // edge, but reject wild extrapolation that would warp the wrong region.
-  for (const p of d.quad) {
-    if (!Number.isFinite(p.x) || !Number.isFinite(p.y)) return null;
-    if (p.x < -0.15 * pw || p.x > 1.15 * pw || p.y < -0.15 * ph || p.y > 1.15 * ph) return null;
-  }
+  // Reject geometrically implausible quads (table edges, wild extrapolation).
+  const evaluation = evaluateQuad(d.quad, pw, ph, {
+    slackX: 0.15, slackY: 0.15, minAreaRatio: 0.02, minSideDiagRatio: 0.06,
+  });
+  if (!evaluation.ok) return null;
   const kx = canvas.width / pw, ky = canvas.height / ph;
   return {
-    quad: d.quad.map((p) => ({ x: Math.round(p.x * kx), y: Math.round(p.y * ky) })),
+    quad: evaluation.quad.map((p) => ({ x: Math.round(p.x * kx), y: Math.round(p.y * ky) })),
     confidence: d.confidence,
     source: d.source,
+    marginal: evaluation.visibleAreaRatio < 0.18 || evaluation.maxOutside > 0.05,
   };
 }
 
@@ -113,6 +114,9 @@ export async function createPageFromPhoto(blob, {
     thumb: '',
     detected: false,
     detConfidence: 0,
+    cropSuspect: false,
+    cornersManual: false,
+    cropGuardReasons: [],
     ocrLangs: [],
     createdAt: Date.now(),
   };
@@ -120,6 +124,7 @@ export async function createPageFromPhoto(blob, {
     page.corners = src.det.quad;
     page.detected = true;
     page.detConfidence = src.det.confidence || 0;
+    page.cropSuspect = !!src.det.marginal;
   }
   page._sourceBlob = src.blob; // transient, persisted by the caller
   return page;
@@ -192,9 +197,26 @@ export async function processStoredPage(doc, page, opts = {}) {
   const raster = canvasToRaster(canvas);
   canvas.width = 0; canvas.height = 0;
 
-  const useQuad = page.autoCrop !== false && page.corners && page.corners.length === 4;
+  let quad = page.autoCrop !== false && page.corners && page.corners.length === 4
+    ? page.corners
+    : null;
+  if (quad && !page.cornersManual) {
+    const evaluation = evaluateQuad(quad, page.srcW, page.srcH, {
+      slackX: 0.18, slackY: 0.18, minAreaRatio: 0.02, minSideDiagRatio: 0.06,
+    });
+    if (!evaluation.ok) {
+      // Never warp a geometrically impossible auto quad: keep the full photo
+      // and ask the user to adjust manually instead of producing black wedges.
+      quad = null;
+      page.cropSuspect = true;
+      page.cropGuardReasons = evaluation.reasons;
+    } else if (isMarginalQuad(evaluation, page.detConfidence || 0)) {
+      page.cropSuspect = true;
+    }
+  }
+
   const res = await processPage(raster, {
-    quad: useQuad ? page.corners : null,
+    quad,
     rotation: page.rotation || 0,
     filter: page.filter || 'auto',
     trimBorder: page.trimBorder !== false,

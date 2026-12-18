@@ -157,7 +157,7 @@ def main():
         page.goto(base, wait_until="load")
         page.wait_for_selector(".view-home h1", timeout=15000)
         check(page.inner_text("h1").strip() == "Document Scanner", "home renders in English")
-        check(page.evaluate("() => window.__ds.version") == "1.4.0", "app version is 1.4.0")
+        check(page.evaluate("() => window.__ds.version") == "1.5.0", "app version is 1.5.0")
         page.wait_for_timeout(500)
 
         print("2. Import two photos → editor")
@@ -436,10 +436,16 @@ def main():
             shot(page, "scanner-captured.png")
             page.click(".cam-done-btn")
             wait_editor_ready(120000)
-            sp = page.evaluate("() => { const p = window.__ds.state.doc.pages[0]; return {w:p.outW,h:p.outH,filter:p.filter,det:p.detected,autoCrop:p.autoCrop,textCrop:p.textCrop}; }")
+            sp = page.evaluate("""() => { const p = window.__ds.state.doc.pages[0]; return {
+                w:p.outW,h:p.outH,filter:p.filter,det:p.detected,autoCrop:p.autoCrop,textCrop:p.textCrop,
+                suspect:!!p.cropSuspect, hasCorners:!!(p.corners && p.corners.length===4), reasons:p.cropGuardReasons||[] }; }""")
             print("  scanned page:", sp)
             check(sp["w"] > 300 and sp["h"] > 300, "camera capture processed into a page")
-            check(sp["filter"] == "bw" and sp["det"] is True and sp["autoCrop"] is True, "capture carries the live-crop corners and the selected preset")
+            check(sp["filter"] == "bw" and sp["autoCrop"] is True, "capture keeps the selected filter and auto-crop setting")
+            check((sp["det"] and sp["hasCorners"]) or (not sp["det"] and sp["suspect"]),
+                  "uncertain zoomed quad safely falls back to full frame and asks for review")
+            if sp["suspect"]:
+                check(page.locator(".crop-review-bar").count() >= 1, "editor shows the manual crop review banner")
             page.click('[data-act="editor-back"]')
             page.wait_for_selector(".view-home .doc-item", timeout=10000)
             page.wait_for_timeout(500)

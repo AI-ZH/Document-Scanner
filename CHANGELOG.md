@@ -2,6 +2,29 @@
 
 All notable changes to **Document Scanner** are documented here.
 
+## v1.5.0 — 2026-12-18
+
+A safety-first crop release for real multi-lens Android phones, especially devices such as the Xiaomi 14 Ultra where the browser/WebView does not expose the system camera's 0.5× lens.
+
+### Added
+- **Conservative quad guard** — live and still-detected corners are validated for convexity, visible area, side degeneration, implausible angles and extrapolation outside the photo. An unsafe auto crop is no longer warped into a skewed image containing desk/shadow wedges; the app keeps the full captured frame and marks the page for review.
+- **One-tap crop review** — uncertain pages show an amber “Review crop edges” banner in the editor and pulse the **Adjust** button. Existing saved pages with geometrically invalid auto corners are flagged when the editor opens, without overwriting manually adjusted corners.
+- **System-camera capture shortcut** — a compact **System cam** action is always available beside the camera toggles (and remains in the permission fallback). It opens the phone's own camera through the file/capture intent, so lenses and modes hidden from the web camera API (including manufacturer 0.5× / document modes where supported by the camera app) can be used before returning to the scanner's crop, enhancement and export pipeline.
+- **Lens candidate ranking** — ultra-wide-labelled devices are probed first, labelled front cameras are excluded with Chinese/English label patterns, unlabelled WebView devices are still tested by field of view, and up to five candidates are considered.
+
+### Changed
+- Live hints older than 1.5 s are not used for capture; the previous 2.5 s window could apply a stale quad after the paper moved.
+- While edge tracking is briefly lost, the last box turns amber and the status explicitly says edges are unstable/retrying instead of showing “looking for edges” together with an apparently confident yellow quad.
+- Capture metadata now includes quad age, stability and confidence for debugging and fusion decisions.
+
+### Platform limitation
+- Chrome/PWA and Android WebView can only use cameras and zoom ratios exposed by the web platform. On many Xiaomi/HyperOS devices the physical ultra-wide camera and the system Document mode are not exposed to `getUserMedia`; the in-app web preview therefore cannot reproduce the native camera's 0.5× stop or vendor document-detection quality. The system-camera shortcut is the supported workaround in this release; a native CameraX bridge remains a larger future APK-only direction.
+
+### Tests
+- New `quad-guard.test.mjs` coverage for normal, far-outside, degenerate, collinear, edge-touching and marginal quads plus deviation math.
+- New `camera-devices.test.mjs` coverage for front/wide labels and unlabelled WebView enumeration.
+- 36 Node tests pass; Playwright E2E passes and now verifies the safe full-frame fallback + review banner for an over-zoomed synthetic capture.
+
 ## v1.4.0 — 2026-12-18
 
 Stepless zoom and zoomed-capture alignment fixes.
