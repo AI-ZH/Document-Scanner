@@ -27,6 +27,7 @@ import {
   clampQuad,
 } from './geometry.js';
 import { estimateSkew } from './deskew.js';
+import { trimToContent } from './content.js';
 import {
   normalizeIllumination,
   stretchContrast,
@@ -76,7 +77,7 @@ async function straighten(raster, stage) {
 
 /**
  * @param {object} source RGBA raster of the original photo
- * @param {object} opts { quad, rotation, filter, trimBorder, autoDeskew, preview, maxSide }
+ * @param {object} opts { quad, rotation, filter, trimBorder, autoDeskew, textCrop, preview, maxSide }
  * @param {(stage:string)=>Promise|void} [onStage]
  */
 export async function processPage(source, opts = {}, onStage = noop) {
@@ -110,10 +111,24 @@ export async function processPage(source, opts = {}, onStage = noop) {
     skew: 0,
     deskewed: false,
     trimmed: false,
+    textTrimmed: false,
     quad: quad.map((p) => ({ x: Math.round(p.x), y: Math.round(p.y) })),
   };
 
+  // Text-adaptive crop: trim empty paper margins around the content. Archival
+  // filters keep their fixed A4 · 300 DPI output contract, so they opt out.
+  const maybeTextCrop = async () => {
+    if (!opts.textCrop || isArchivalFilter(filter)) return;
+    const tr = trimToContent(raster, typeof opts.textCrop === 'object' ? opts.textCrop : {});
+    if (tr.trimmed) {
+      raster = tr.raster;
+      meta.textTrimmed = true;
+      await stage('content');
+    }
+  };
+
   if (filter === 'original') {
+    await maybeTextCrop();
     return { raster, filter, dpi: dpiForRaster(raster), meta };
   }
 
@@ -183,7 +198,7 @@ export async function processPage(source, opts = {}, onStage = noop) {
       denoiseMedian(raster, 1);
       stretchContrast(raster, 0.004, 0.997);
       unsharpMask(raster, 0.55);
-      if (!preview) raster = resizeToLongSide(raster, ARCHIVAL_LONG_SIDE, false);
+      if (!preview) raster = resizeToLongSide(raster, ARCHIVAL_LONG_SIDE, true); // re-pin to exactly 3508 after straighten trims
       await stage('enhance');
       break;
     }
@@ -194,13 +209,14 @@ export async function processPage(source, opts = {}, onStage = noop) {
       binarizeSauvola(raster, { k: 0.2 });
       await stage('binarize');
       despeckle(raster, ARCHIVAL_MIN_SPECK);
-      if (!preview) raster = resizeToLongSide(raster, ARCHIVAL_LONG_SIDE, false);
+      if (!preview) raster = resizeToLongSide(raster, ARCHIVAL_LONG_SIDE, true); // re-pin to exactly 3508 after straighten trims
       break;
     }
     default:
       break;
   }
 
+  await maybeTextCrop();
   return { raster, filter, dpi: dpiForRaster(raster), meta };
 }
 

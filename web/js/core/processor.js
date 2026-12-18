@@ -32,9 +32,37 @@ export function canvasToRaster(canvas) {
 }
 
 /**
+ * Detect the page quad on a small preview drawn from an existing canvas.
+ * Returns coordinates in `canvas` pixel space, or null.
+ */
+function detectOnCanvas(canvas, previewSide = 720) {
+  const scale = Math.min(1, previewSide / Math.max(canvas.width, canvas.height));
+  const pw = Math.max(8, Math.round(canvas.width * scale));
+  const ph = Math.max(8, Math.round(canvas.height * scale));
+  const pc = document.createElement('canvas');
+  pc.width = pw; pc.height = ph;
+  const pctx = pc.getContext('2d', { willReadFrequently: true });
+  pctx.imageSmoothingEnabled = true;
+  pctx.imageSmoothingQuality = 'high';
+  pctx.drawImage(canvas, 0, 0, pw, ph);
+  const raster = { width: pw, height: ph, data: pctx.getImageData(0, 0, pw, ph).data };
+  pc.width = 0; pc.height = 0;
+  const d = detectQuad(raster, { maxSide: 480 });
+  if (!d || !(d.confidence > 0.25) || d.source === 'full') return null;
+  const kx = canvas.width / pw, ky = canvas.height / ph;
+  return {
+    quad: d.quad.map((p) => ({ x: Math.round(p.x * kx), y: Math.round(p.y * ky) })),
+    confidence: d.confidence,
+    source: d.source,
+  };
+}
+
+/**
  * Store a captured / imported photo as the page's original:
- * decode → cap resolution → re-encode as high-quality JPEG.
- * @returns {Promise<{blob:Blob, width:number, height:number}>}
+ * decode → cap resolution → re-encode as high-quality JPEG, and detect the
+ * document edges on a preview while the decoded bitmap is already in memory
+ * (so no second full decode is needed).
+ * @returns {Promise<{blob:Blob, width:number, height:number, det:object|null}>}
  */
 export async function normalizeSourceBlob(blob) {
   let bmp;
@@ -46,10 +74,12 @@ export async function normalizeSourceBlob(blob) {
   const sw = bmp.width || bmp.naturalWidth, sh = bmp.height || bmp.naturalHeight;
   const canvas = drawToCanvas(bmp, sw, sh, MAX_SOURCE_SIDE);
   if (bmp.close) bmp.close();
+  let det = null;
+  try { det = detectOnCanvas(canvas); } catch (e) { det = null; }
   // If already JPEG within limits and not re-encoded before, still re-encode to
   // normalise EXIF orientation and colour profile.
   const out = await new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', 0.93));
-  const res = { blob: out, width: canvas.width, height: canvas.height };
+  const res = { blob: out, width: canvas.width, height: canvas.height, det };
   canvas.width = 0; canvas.height = 0;
   return res;
 }
@@ -57,7 +87,9 @@ export async function normalizeSourceBlob(blob) {
 export function defaultFilterName() { return 'auto'; }
 
 /** Create a new page record for a doc from a raw photo blob. */
-export async function createPageFromPhoto(blob, { filter = 'auto', autoDeskew = true, trimBorder = true } = {}) {
+export async function createPageFromPhoto(blob, {
+  filter = 'auto', autoDeskew = true, trimBorder = true, autoCrop = true, textCrop = true,
+} = {}) {
   const src = await normalizeSourceBlob(blob);
   const page = {
     id: uid('p'),
@@ -68,6 +100,8 @@ export async function createPageFromPhoto(blob, { filter = 'auto', autoDeskew = 
     filter,
     autoDeskew,
     trimBorder,
+    autoCrop: autoCrop !== false,   // use detected corners to crop the page
+    textCrop: textCrop !== false,   // trim blank margins around the text block
     outW: 0, outH: 0, dpi: 0, skew: 0,
     bilevel: false,
     thumb: '',
@@ -75,6 +109,10 @@ export async function createPageFromPhoto(blob, { filter = 'auto', autoDeskew = 
     ocrLangs: [],
     createdAt: Date.now(),
   };
+  if (page.autoCrop && src.det) {
+    page.corners = src.det.quad;
+    page.detected = true;
+  }
   page._sourceBlob = src.blob; // transient, persisted by the caller
   return page;
 }
@@ -86,20 +124,21 @@ export async function createPageFromPhoto(blob, { filter = 'auto', autoDeskew = 
 export async function detectPageCorners(page, origBlob) {
   const bmp = await decodeImage(origBlob);
   const fullW = page.srcW, fullH = page.srcH;
-  const scale = Math.min(1, 1400 / Math.max(fullW, fullH));
-  const cw = Math.round(fullW * scale), ch = Math.round(fullH * scale);
-  const canvas = document.createElement('canvas');
-  canvas.width = cw; canvas.height = ch;
-  const ctx = canvas.getContext('2d', { willReadFrequently: true });
-  ctx.drawImage(bmp, 0, 0, cw, ch);
+  const canvas = drawToCanvas(bmp, fullW, fullH, 720);
   if (bmp.close) bmp.close();
-  const raster = canvasToRaster(canvas);
+  const det = detectOnCanvas(canvas, 720);
+  const cw = canvas.width, ch = canvas.height;
   canvas.width = 0; canvas.height = 0;
-  const det = detectQuad(raster, { maxSide: 720 });
+  if (det) {
+    const kx = fullW / cw, ky = fullH / ch;
+    det.quad = det.quad.map((p) => ({ x: Math.round(p.x * kx), y: Math.round(p.y * ky) }));
+    return det;
+  }
+  // Nothing found: report the full frame so callers can tell "no edges".
   return {
-    quad: det.quad.map((p) => ({ x: (p.x * fullW) / cw, y: (p.y * fullH) / ch })),
-    confidence: det.confidence,
-    source: det.source,
+    quad: fullQuad(fullW, fullH),
+    confidence: 0,
+    source: 'full',
   };
 }
 
@@ -145,13 +184,14 @@ export async function processStoredPage(doc, page, opts = {}) {
   const raster = canvasToRaster(canvas);
   canvas.width = 0; canvas.height = 0;
 
-  const quad = page.corners && page.corners.length === 4 ? page.corners : null;
+  const useQuad = page.autoCrop !== false && page.corners && page.corners.length === 4;
   const res = await processPage(raster, {
-    quad,
+    quad: useQuad ? page.corners : null,
     rotation: page.rotation || 0,
     filter: page.filter || 'auto',
     trimBorder: page.trimBorder !== false,
     autoDeskew: page.autoDeskew !== false,
+    textCrop: page.textCrop !== false,
   }, (stage) => { if (opts.onStage) opts.onStage(stage); });
 
   // release big buffers early
@@ -162,6 +202,7 @@ export async function processStoredPage(doc, page, opts = {}) {
   page.outH = res.raster.height;
   page.dpi = Math.round(res.dpi * 100) / 100;
   page.skew = res.meta.skew;
+  page.textTrimmed = !!res.meta.textTrimmed;
   page.bilevel = bilevel;
   page.thumb = rasterToThumb(res.raster, 148);
   page.processedAt = Date.now();

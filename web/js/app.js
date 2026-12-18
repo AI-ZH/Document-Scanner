@@ -18,16 +18,17 @@ import { exportPdf, exportImages } from './export/exporter.js';
 
 /* ------------------------------------------------------------------ state */
 
-const APP_VERSION = '1.0.0';
+const APP_VERSION = '1.1.0';
 const LS_SETTINGS = 'ds.settings';
 const STAGE_TEXT = {
   warp: 'stageWarp', trim: 'stageTrim', enhance: 'stageEnhance',
   deskew: 'stageDeskew', binarize: 'stageBinarize', scale: 'stageScale',
+  content: 'stageContent',
 };
 
 const state = {
   view: 'home',
-  settings: { lang: 'auto', defaultFilter: 'auto' },
+  settings: { lang: 'auto', defaultFilter: 'auto', camAutoCrop: true, camAutoCapture: false },
   docs: [],
   doc: null,
   pageIndex: 0,
@@ -56,6 +57,8 @@ function loadSettings() {
   } catch { /* ignore */ }
   if (!['auto', 'zh', 'en'].includes(state.settings.lang)) state.settings.lang = 'auto';
   if (!FILTERS.includes(state.settings.defaultFilter)) state.settings.defaultFilter = 'auto';
+  if (typeof state.settings.camAutoCrop !== 'boolean') state.settings.camAutoCrop = true;
+  if (typeof state.settings.camAutoCapture !== 'boolean') state.settings.camAutoCapture = false;
 }
 function saveSettings() {
   try { localStorage.setItem(LS_SETTINGS, JSON.stringify(state.settings)); } catch { /* ignore */ }
@@ -110,23 +113,46 @@ async function makeThumbFromBlob(blob, maxSize = 148) {
   }
 }
 
-/** Decode a photo, store the original, detect corners and append a page to doc. */
-async function addPhotoToDoc(doc, blob) {
+/** Shoelace area of a quad (absolute). */
+function quadAreaPx(q) {
+  let a = 0;
+  for (let i = 0; i < q.length; i++) {
+    const p = q[i], n = q[(i + 1) % q.length];
+    a += p.x * n.y - n.x * p.y;
+  }
+  return Math.abs(a) / 2;
+}
+
+/**
+ * Decode a photo, store the original, detect corners and append a page to doc.
+ * `hint` is the live quad tracked by the camera preview: when the still image
+ * is too hard to analyse (low light, heavy shadow) the hint is mapped onto the
+ * photo so the page still gets cropped along the edges the user saw on screen.
+ */
+async function addPhotoToDoc(doc, blob, hint = null) {
+  const autoCrop = state.settings.camAutoCrop !== false;
   const page = await createPageFromPhoto(blob, {
     filter: state.settings.defaultFilter || 'auto',
     autoDeskew: true,
     trimBorder: true,
+    autoCrop,
+    textCrop: true,
   });
+  if (autoCrop && !page.detected && hint && hint.quad && hint.quad.length === 4 && hint.videoW > 0 && hint.videoH > 0) {
+    const srcAspect = page.srcW / page.srcH;
+    const vidAspect = hint.videoW / hint.videoH;
+    if (Math.abs(srcAspect - vidAspect) / vidAspect < 0.08) {
+      const kx = page.srcW / hint.videoW, ky = page.srcH / hint.videoH;
+      const quad = hint.quad.map((p) => ({ x: Math.round(p.x * kx), y: Math.round(p.y * ky) }));
+      if (quadAreaPx(quad) >= page.srcW * page.srcH * 0.08) {
+        page.corners = quad;
+        page.detected = true;
+      }
+    }
+  }
   const origBlob = page._sourceBlob;
   delete page._sourceBlob;
   await store.putBlob(store.blobKey(doc.id, page.id, 'orig'), origBlob);
-  try {
-    const det = await detectPageCorners(page, origBlob);
-    if (det && det.confidence > 0.3 && det.source && det.source !== 'full') {
-      page.corners = det.quad;
-      page.detected = true;
-    }
-  } catch (e) { console.warn('[detect]', e); }
   page.thumb = await makeThumbFromBlob(origBlob);
   doc.pages.push(page);
   if (doc.pages.length === 1) doc.cover = page.thumb;
@@ -318,11 +344,19 @@ async function renderScan(seq = state.routeSeq) {
     }
   };
 
+  // The camera only offers the three everyday presets; other filters stay
+  // available in the editor. Keep the default filter in sync with the chip.
+  const CAM_FILTERS = ['original', 'auto', 'bw'];
+  if (!CAM_FILTERS.includes(state.settings.defaultFilter)) {
+    state.settings.defaultFilter = 'auto';
+    saveSettings();
+  }
+
   const scanner = new CameraScanner(host, {
-    onCapture: async (blob) => {
+    onCapture: async (blob, hint) => {
       const d = state.scanDoc;
       try {
-        const page = await addPhotoToDoc(d, blob);
+        const page = await addPhotoToDoc(d, blob, hint);
         scanner.updateCount(d.pages.length, page.thumb);
       } catch (e) {
         console.warn('[scan] capture failed', e);
@@ -331,6 +365,16 @@ async function renderScan(seq = state.routeSeq) {
     },
     onClose: () => finish(false),
     onDone: () => finish(true),
+    onPrefsChange: (patch) => {
+      if (patch.filter) state.settings.defaultFilter = patch.filter;
+      if ('autoCrop' in patch) state.settings.camAutoCrop = !!patch.autoCrop;
+      if ('autoCapture' in patch) state.settings.camAutoCapture = !!patch.autoCapture;
+      saveSettings();
+    },
+  }, {
+    filter: state.settings.defaultFilter,
+    autoCrop: state.settings.camAutoCrop !== false,
+    autoCapture: !!state.settings.camAutoCapture,
   });
   state.camera = scanner;
   scanner.updateCount(doc.pages.length, doc.pages.length ? doc.pages[doc.pages.length - 1].thumb : '');
@@ -355,6 +399,9 @@ function editorHtml(doc, idx) {
     </button>`).join('');
   const deskewOn = page.autoDeskew !== false;
   const borderOn = page.trimBorder !== false;
+  const autoCropOn = page.autoCrop !== false;
+  const textCropOn = page.textCrop !== false;
+  const showTextCrop = !isArchival(page.filter);
   return `
     <section class="view view-editor">
       <header class="topbar">
@@ -378,8 +425,10 @@ function editorHtml(doc, idx) {
         <p class="filter-desc">${escapeHtml(filterDesc(page.filter))}</p>
         <div class="action-row">
           <button class="act-chip" data-act="editor-crop">${icon('crop', 18)}<span>${escapeHtml(t('editorAdjust'))}</span></button>
+          <button class="act-chip toggle ${autoCropOn ? 'on' : ''}" data-act="editor-autocrop" aria-pressed="${autoCropOn}">${icon('scanLine', 18)}<span>${escapeHtml(t('editorAutoCrop'))}</span></button>
+          ${showTextCrop ? `<button class="act-chip toggle ${textCropOn ? 'on' : ''}" data-act="editor-textcrop" aria-pressed="${textCropOn}" title="${escapeHtml(t('editorTextCropHint'))}">${icon('fileText', 18)}<span>${escapeHtml(t('editorTextCrop'))}</span></button>` : ''}
           <button class="act-chip" data-act="editor-rotate">${icon('rotateCw', 18)}<span>${escapeHtml(t('editorRotate'))}</span></button>
-          <button class="act-chip toggle ${deskewOn ? 'on' : ''}" data-act="editor-deskew" aria-pressed="${deskewOn}">${icon('scanLine', 18)}<span>${escapeHtml(t('editorDeskew'))}</span></button>
+          <button class="act-chip toggle ${deskewOn ? 'on' : ''}" data-act="editor-deskew" aria-pressed="${deskewOn}">${icon('auto', 18)}<span>${escapeHtml(t('editorDeskew'))}</span></button>
           <button class="act-chip toggle ${borderOn ? 'on' : ''}" data-act="editor-border" aria-pressed="${borderOn}">${icon('layers', 18)}<span>${escapeHtml(t('editorBorder'))}</span></button>
           <button class="act-chip danger" data-act="editor-delete">${icon('trash', 18)}<span>${escapeHtml(t('editorDeletePage'))}</span></button>
         </div>
@@ -587,6 +636,7 @@ async function renderCropRoute(docId, index, seq = state.routeSeq) {
     onApply: async (corners) => {
       page.corners = corners.map((p) => ({ x: Math.round(p.x), y: Math.round(p.y) }));
       page.detected = true;
+      page.autoCrop = true;
       try { await store.putDoc(doc); } catch (e) { console.warn(e); }
       await nextFrame();
       try {
@@ -1041,6 +1091,39 @@ async function onAppClick(e) {
     }
     if (act === 'editor-rotate') {
       page.rotation = ((page.rotation || 0) + 1) % 4;
+      await reprocessCurrent();
+      return;
+    }
+    if (act === 'editor-autocrop') {
+      const turnOn = !(page.autoCrop !== false);
+      if (turnOn && (!page.corners || page.corners.length !== 4)) {
+        // No corners stored yet: look for the page edges on the original now.
+        state.busy = true;
+        setEditorBusy(true, t('editorAnalyzing'));
+        await nextFrame();
+        let det = null;
+        try {
+          const orig = await store.getBlob(store.blobKey(doc.id, page.id, 'orig'));
+          if (orig) det = await detectPageCorners(page, orig);
+        } catch (e) { console.warn('[detect]', e); }
+        state.busy = false;
+        if (det && det.confidence > 0.25 && det.source && det.source !== 'full') {
+          page.corners = det.quad.map((p) => ({ x: Math.round(p.x), y: Math.round(p.y) }));
+          page.detected = true;
+          page.autoCrop = true;
+        } else {
+          setEditorBusy(false);
+          toast(t('editorNoDetect'));
+          return;
+        }
+      } else {
+        page.autoCrop = turnOn;
+      }
+      await reprocessCurrent();
+      return;
+    }
+    if (act === 'editor-textcrop') {
+      page.textCrop = !(page.textCrop !== false);
       await reprocessCurrent();
       return;
     }

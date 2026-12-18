@@ -12,6 +12,7 @@ import { detectQuad } from '../web/js/cv/detect.js';
 import { estimateSkew } from '../web/js/cv/deskew.js';
 import { normalizeIllumination, binarizeSauvola, despeckle } from '../web/js/cv/enhance.js';
 import { processPage, ARCHIVAL_LONG_SIDE } from '../web/js/cv/pipeline.js';
+import { detectContentBox, trimToContent } from '../web/js/cv/content.js';
 
 function fillRect(r, x0, y0, w, h, [rr, gg, bb]) {
   for (let y = y0; y < y0 + h; y++) {
@@ -244,4 +245,64 @@ test('resizeRaster area-averaging keeps average colour', () => {
   assert.ok(Math.abs(small.data[p] - 200) < 6);
   const q = (5 * 10 + 8) * 4;
   assert.ok(Math.abs(small.data[q] - 10) < 6);
+});
+
+/** White page with a block of "text" lines made of small runs. */
+function makeTextPage(w = 800, h = 1000) {
+  const r = createRaster(w, h, 250, 250, 248);
+  for (let row = 0; row < 12; row++) {
+    const y = 300 + row * 26;
+    for (let x = 200; x < 600; x += 58) fillRect(r, x, y, 44, 9, [30, 30, 36]);
+  }
+  return r;
+}
+
+test('content crop: finds the text block and trims the empty margins', () => {
+  const r = makeTextPage(800, 1000);
+  const box = detectContentBox(r);
+  assert.ok(box, 'content box found');
+  assert.ok(box.x >= 180 && box.x <= 212, `x ${box.x}`);
+  assert.ok(box.y >= 280 && box.y <= 312, `y ${box.y}`);
+  assert.ok(box.x + box.w <= 620 && box.x + box.w >= 588, `right ${box.x + box.w}`);
+  assert.ok(box.y + box.h <= 640 && box.y + box.h >= 588, `bottom ${box.y + box.h}`);
+  const res = trimToContent(r, { pad: 20 });
+  assert.equal(res.trimmed, true);
+  assert.ok(res.raster.width < 520 && res.raster.height < 430, `${res.raster.width}x${res.raster.height}`);
+  assert.ok(res.raster.width > 380 && res.raster.height > 300);
+});
+
+test('content crop: a blank page and a full-width shadow band are not treated as content', () => {
+  const blank = createRaster(600, 800, 248, 248, 246);
+  assert.equal(detectContentBox(blank), null);
+  assert.equal(trimToContent(blank).trimmed, false);
+
+  const r = makeTextPage(800, 1000);
+  fillRect(r, 0, 820, 800, 50, [120, 120, 124]); // dark band touching both sides
+  const box = detectContentBox(r);
+  assert.ok(box, 'box still found');
+  assert.ok(box.y + box.h < 700, `band ignored (bottom ${box.y + box.h})`);
+  assert.ok(box.x >= 180 && box.x + box.w <= 620, 'band does not widen the box');
+});
+
+test('pipeline: textCrop option trims margins, archival is exempt', async () => {
+  const r = createRaster(800, 1000, 250, 250, 248);
+  fillRect(r, 0, 0, 800, 8, [20, 20, 20]); // a thin dark frame around the page
+  fillRect(r, 0, 992, 800, 8, [20, 20, 20]);
+  fillRect(r, 0, 0, 8, 1000, [20, 20, 20]);
+  fillRect(r, 792, 0, 8, 1000, [20, 20, 20]);
+  for (let row = 0; row < 10; row++) {
+    const y = 360 + row * 28;
+    for (let x = 220; x < 580; x += 60) fillRect(r, x, y, 46, 10, [25, 25, 30]);
+  }
+  const stages = [];
+  const off = await processPage(r, { filter: 'auto', textCrop: false }, (s) => { stages.push(s); });
+  const on = await processPage(r, { filter: 'auto', textCrop: true }, (s) => { stages.push(s); });
+  assert.equal(off.meta.textTrimmed, false);
+  assert.equal(on.meta.textTrimmed, true);
+  assert.ok(stages.includes('content'));
+  assert.ok(on.raster.width < off.raster.width * 0.72, `${on.raster.width} vs ${off.raster.width}`);
+  assert.ok(on.raster.height < off.raster.height * 0.55, `${on.raster.height} vs ${off.raster.height}`);
+  const arch = await processPage(r, { filter: 'archival', textCrop: true });
+  assert.equal(Math.max(arch.raster.width, arch.raster.height), ARCHIVAL_LONG_SIDE);
+  assert.equal(arch.meta.textTrimmed, false);
 });

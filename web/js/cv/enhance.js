@@ -261,8 +261,8 @@ export function despeckle(raster, minArea = 8) {
 /** Resize raster so its longer side equals `longSide` (never upscales by default). */
 export function resizeToLongSide(raster, longSide, allowUpscale = true) {
   const cur = Math.max(raster.width, raster.height);
-  if (!allowUpscale && cur >= longSide) return raster;
-  if (Math.abs(cur - longSide) < 2) return raster;
+  if (!allowUpscale && cur <= longSide) return raster; // never upscale when not asked to
+  if (cur === longSide) return raster;
   const k = longSide / cur;
   return resizeRaster(raster, Math.round(raster.width * k), Math.round(raster.height * k));
 }

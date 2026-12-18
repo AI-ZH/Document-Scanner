@@ -53,6 +53,11 @@ const STRINGS = {
   camChooseGallery: ['从相册选择', 'Choose from gallery'],
   camNoPages: ['至少扫描 1 页', 'Scan at least one page'],
   camBatchHint: ['连续拍摄多页后点“完成”，自动合并为一个文档', 'Capture several pages, then tap Done to combine them into one document'],
+  camAutoCrop: ['自动裁边', 'Auto crop'],
+  camAutoCropOff: ['自动裁边已关闭 · 整页拍摄', 'Auto crop off · full frame'],
+  camFilterOriginal: ['原图', 'Original'],
+  camFilterAuto: ['增强', 'Enhance'],
+  camFilterBw: ['黑白', 'B&W'],
 
   // Editor
   editorTitleDefault: ['未命名扫描', 'Untitled scan'],
@@ -62,6 +67,9 @@ const STRINGS = {
   editorDeletePage: ['删页', 'Remove'],
   editorDeskew: ['自动纠偏', 'Auto-straighten'],
   editorBorder: ['黑边处理', 'Edge cleanup'],
+  editorAutoCrop: ['自动裁边', 'Auto crop'],
+  editorTextCrop: ['文本裁切', 'Text crop'],
+  editorTextCropHint: ['按文字内容裁去四周空白边距', 'Trim blank margins around the text content'],
   editorProcessingPages: ['正在处理页面 {i}/{n}…', 'Processing page {i}/{n}…'],
   importing: ['正在导入第 {i}/{n} 张…', 'Importing image {i} of {n}…'],
   editorAddPage: ['添加', 'Add'],
@@ -104,6 +112,7 @@ const STRINGS = {
   stageDeskew: ['自动纠偏…', 'Straightening…'],
   stageBinarize: ['二值化…', 'Binarizing…'],
   stageScale: ['缩放至 300 DPI…', 'Scaling to 300 DPI…'],
+  stageContent: ['裁去空白边距…', 'Trimming blank margins…'],
 
   // Crop editor
   cropTitle: ['调整边缘', 'Adjust edges'],

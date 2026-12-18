@@ -2,6 +2,30 @@
 
 All notable changes to **Document Scanner** are documented here.
 
+## v1.1.0 — 2026-12-18
+
+Camera & cropping overhaul — cooler on the phone, and it actually hugs the page.
+
+### Added
+- **Auto crop switch in the scanner** — when off, the live detection loop is stopped entirely (no CV work, much less heat) and captures keep the full frame; the state is remembered.
+- **Per-page Auto crop / Text crop toggles in the editor** — edge-based cropping and text-adaptive margin trimming can be switched on/off independently, with instant reprocessing. Turning Auto crop on re-detects the page edges from the stored original if none were kept.
+- **Text-adaptive crop (new CV module `content.js`)** — trims blank paper margins around the text block using local-mean ink detection and row/column run projections; long straight shadow/border lines are ignored, the trim is padded and capped so content is never cut. Enabled by default for non-archival filters; archival filters keep A4 · 300 DPI.
+- **Live zoom stops** when the camera exposes zoom capabilities (e.g. 0.5× / 1× / 2× / 3×), plus torch and auto-capture chips.
+- **Camera quick presets** Original / Enhance / B&W, persisted as the default filter.
+- Live preview quad is passed as a crop hint to the captured still when the still detection does not find clean edges.
+
+### Changed
+- **Scanner UI rebuilt after the native document camera**: full-screen preview, rule-of-thirds grid, yellow→green tracking quad with plain stroke (no shadow blur, no full-screen dimming), bottom zoom / toggles / big shutter / thumbnail / Done.
+- **Much lighter detection loop**: 320 px frame at ~4 Hz (~5 Hz with auto-capture), reusable frame canvas and scratch buffers, overlay repainted only when the quad moved; detection no longer runs while a capture is busy, and the view resumes correctly after returning from the background.
+- **New edge detector**: shared scratch buffers, area downsampling, separable morphology, two strategies (gradient edges + bright-paper region) with frame-touching / inner-table / low-contrast rejection; typical frame 3–10 ms on desktop at 320 px.
+- Photo import now detects edges in the same decode pass (no second 1400 px decode).
+- Archival output is re-pinned to exactly 3508 px long side after straightening trims.
+- Service-worker cache version bumped; Android `versionName 1.1.0` (`versionCode 2`).
+
+### Tests
+- 20 Node unit tests (new: content-box detection, shadow-band rejection, pipeline textCrop vs archival exemption).
+- E2E extended for both editor switches, live quad, Auto crop off stopping the timer, filter presets and scanned-page filter.
+
 ## v1.0.0 — 2026-12-18
 
 First public release.

@@ -1,16 +1,55 @@
 /**
  * Document Scanner — automatic document boundary detection.
  *
- * Pipeline (all in plain JS, tuned to run in a few ms on a ~720px frame):
- *   gray → 3x3 blur → Sobel magnitude → Otsu threshold → 2× dilation
- *   → 8-connected components → largest candidate → convex hull
- *   → Douglas–Peucker polygon simplification → 4 corners
- *   → edge-support verification & confidence score
+ * Two complementary strategies (all plain JS, tuned for live frames of
+ * ~320 px long side, ~5–15 ms on a phone):
+ *
+ *  1. Edge based:  gray → 3×3 blur → Sobel → Otsu threshold → 2× dilation
+ *     → 8-connected components → largest candidate → convex hull
+ *     → Douglas–Peucker → 4 corners → edge-support + paper/background contrast.
+ *     Works on any background with a visible border (desk, table, dark surface).
+ *
+ *  2. Paper-region based:  "paperness" = luminance − 0.8·chroma (white, low
+ *     saturation paper scores highest) → Otsu → morphological open
+ *     → largest bright component → convex hull → 4 corners.
+ *     Catches low-contrast borders (white paper on a light-grey desk or tiles)
+ *     where gradient edges are too weak for strategy 1.
+ *
+ * Both share the same sub-pixel corner refinement and validation, and all
+ * intermediate buffers are reused between frames to avoid GC churn (which is
+ * what makes a phone warm during a long live-scan session).
  *
  * Coordinates of the returned quad are in the *source raster's* pixel space.
  */
-import { toGray, resizeGray, blur3Gray } from './image.js';
 import { orderCorners, quadArea, isConvexQuad, clampQuad, dist } from './geometry.js';
+
+/* ------------------------------------------------------------------ scratch */
+
+let SCRATCH = null;
+function scratch(n) {
+  if (!SCRATCH || SCRATCH.n < n) {
+    SCRATCH = {
+      n,
+      gray: new Uint8Array(n),
+      chroma: new Uint8Array(n),
+      score: new Uint8Array(n),
+      tmpF: new Float32Array(n),
+      smooth: new Uint8Array(n),
+      mag: new Uint16Array(n),
+      hist: new Uint32Array(256),
+      bin0: new Uint8Array(n),
+      bin: new Uint8Array(n),
+      tmpB: new Uint8Array(n),
+      tmpC: new Uint8Array(n),
+      mask: new Uint8Array(n),
+      label: new Int32Array(n),
+      stack: new Int32Array(n),
+    };
+  }
+  return SCRATCH;
+}
+
+/* ---------------------------------------------------------------- utilities */
 
 function otsuFromHist(hist) {
   let total = 0;
@@ -33,24 +72,104 @@ function otsuFromHist(hist) {
   return best;
 }
 
-function dilate3(bin, w, h) {
-  const out = new Uint8Array(w * h);
+/** Downsample RGBA raster into gray + chroma planes of size w×h (area sampling). */
+function samplePlanes(raster, w, h, gray, chroma) {
+  const { width: sw, height: sh, data } = raster;
+  if (sw === w && sh === h) {
+    for (let i = 0, p = 0; i < w * h; i++, p += 4) {
+      const r = data[p], g = data[p + 1], b = data[p + 2];
+      gray[i] = (r * 77 + g * 150 + b * 29 + 128) >> 8;
+      const mx = r > g ? (r > b ? r : b) : (g > b ? g : b);
+      const mn = r < g ? (r < b ? r : b) : (g < b ? g : b);
+      chroma[i] = mx - mn;
+    }
+    return;
+  }
+  const fx = sw / w, fy = sh / h;
   for (let y = 0; y < h; y++) {
-    const y0 = y > 0 ? y - 1 : 0, y1 = y < h - 1 ? y + 1 : h - 1;
+    const sy0 = Math.floor(y * fy);
+    const sy1 = Math.max(sy0 + 1, Math.min(sh, Math.ceil((y + 1) * fy)));
+    const stepY = Math.max(1, Math.floor((sy1 - sy0) / 3));
     for (let x = 0; x < w; x++) {
-      const x0 = x > 0 ? x - 1 : 0, x1 = x < w - 1 ? x + 1 : w - 1;
-      let v = 0;
-      for (let yy = y0; yy <= y1 && !v; yy++) {
-        const row = yy * w;
-        for (let xx = x0; xx <= x1; xx++) {
-          if (bin[row + xx]) { v = 1; break; }
+      const sx0 = Math.floor(x * fx);
+      const sx1 = Math.max(sx0 + 1, Math.min(sw, Math.ceil((x + 1) * fx)));
+      const stepX = Math.max(1, Math.floor((sx1 - sx0) / 3));
+      let sr = 0, sg = 0, sb = 0, n = 0;
+      for (let yy = sy0; yy < sy1; yy += stepY) {
+        let p = (yy * sw + sx0) * 4;
+        for (let xx = sx0; xx < sx1; xx += stepX, p += stepX * 4) {
+          sr += data[p]; sg += data[p + 1]; sb += data[p + 2]; n++;
         }
       }
-      out[y * w + x] = v;
+      const r = sr / n, g = sg / n, b = sb / n;
+      const q = y * w + x;
+      gray[q] = (r * 77 + g * 150 + b * 29 + 128) >> 8;
+      const mx = r > g ? (r > b ? r : b) : (g > b ? g : b);
+      const mn = r < g ? (r < b ? r : b) : (g < b ? g : b);
+      chroma[q] = Math.round(mx - mn);
     }
   }
-  return out;
 }
+
+/** Separable 3×3 binomial blur (1,2,1). */
+function blur3(src, w, h, tmp, out) {
+  for (let y = 0; y < h; y++) {
+    const row = y * w;
+    tmp[row] = (src[row] * 3 + src[row + 1] + 2) >> 2;
+    for (let x = 1; x < w - 1; x++) {
+      const i = row + x;
+      tmp[i] = (src[i - 1] + 2 * src[i] + src[i + 1] + 2) >> 2;
+    }
+    tmp[row + w - 1] = (src[row + w - 2] + src[row + w - 1] * 3 + 2) >> 2;
+  }
+  for (let x = 0; x < w; x++) {
+    out[x] = (tmp[x] * 3 + tmp[w + x] + 2) >> 2;
+    for (let y = 1; y < h - 1; y++) {
+      const i = y * w + x;
+      out[i] = (tmp[i - w] + 2 * tmp[i] + tmp[i + w] + 2) >> 2;
+    }
+    out[(h - 1) * w + x] = (tmp[(h - 2) * w + x] + tmp[(h - 1) * w + x] * 3 + 2) >> 2;
+  }
+}
+
+/** 3×3 square dilation, separable (H then V). out-of-frame treated as 0. */
+function dilate3(src, w, h, tmp, dst) {
+  for (let y = 0; y < h; y++) {
+    const row = y * w;
+    for (let x = 0; x < w; x++) {
+      const i = row + x;
+      tmp[i] = ((x > 0 && src[i - 1]) || src[i] || (x < w - 1 && src[i + 1])) ? 1 : 0;
+    }
+  }
+  for (let y = 0; y < h; y++) {
+    const row = y * w;
+    const up = y > 0 ? -w : 0, dn = y < h - 1 ? w : 0;
+    for (let x = 0; x < w; x++) {
+      const i = row + x;
+      dst[i] = ((y > 0 && tmp[i + up]) || tmp[i] || (y < h - 1 && tmp[i + dn])) ? 1 : 0;
+    }
+  }
+}
+
+/** 3×3 square erosion, separable. out-of-frame treated as 0. */
+function erode3(src, w, h, tmp, dst) {
+  for (let y = 0; y < h; y++) {
+    const row = y * w;
+    for (let x = 0; x < w; x++) {
+      const i = row + x;
+      tmp[i] = ((x === 0 || src[i - 1]) && src[i] && (x === w - 1 || src[i + 1])) ? 1 : 0;
+    }
+  }
+  for (let y = 0; y < h; y++) {
+    const row = y * w;
+    for (let x = 0; x < w; x++) {
+      const i = row + x;
+      dst[i] = ((y === 0 || tmp[i - w]) && tmp[i] && (y === h - 1 || tmp[i + w])) ? 1 : 0;
+    }
+  }
+}
+
+/* -------------------------------------------------------------- geometry ops */
 
 /** Convex hull (Andrew's monotone chain), returns points in CCW order. */
 export function convexHull(points) {
@@ -108,10 +227,9 @@ function rdpOpen(pts, eps) {
 function rdpClosed(poly, eps) {
   const n = poly.length;
   if (n < 4) return poly.slice();
-  // Split at the vertex farthest from poly[0].
   let far = 0, maxD = -1;
   for (let i = 1; i < n; i++) {
-    const d = dist({ x: poly[0][0], y: poly[0][1] }, { x: poly[i][0], y: poly[i][1] });
+    const d = Math.hypot(poly[0][0] - poly[i][0], poly[0][1] - poly[i][1]);
     if (d > maxD) { maxD = d; far = i; }
   }
   const chainA = poly.slice(0, far + 1);
@@ -194,7 +312,7 @@ function edgeSupport(quad, bin0, w, h) {
   let total = 0, hits = 0;
   for (let s = 0; s < 4; s++) {
     const a = quad[s], b = quad[(s + 1) % 4];
-    const samples = 28;
+    const samples = 24;
     for (let k = 1; k < samples - 1; k++) {
       const t = 0.04 + (0.92 * k) / (samples - 1);
       const x = Math.round(a.x + (b.x - a.x) * t);
@@ -204,10 +322,10 @@ function edgeSupport(quad, bin0, w, h) {
       for (let dy = -1; dy <= 1 && !hit; dy++) {
         const yy = y + dy;
         if (yy < 0 || yy >= h) continue;
+        const row = yy * w;
         for (let dx = -1; dx <= 1; dx++) {
           const xx = x + dx;
-          if (xx < 0 || xx >= w) continue;
-          if (bin0[yy * w + xx]) { hit = 1; break; }
+          if (xx >= 0 && xx < w && bin0[row + xx]) { hit = 1; break; }
         }
       }
       hits += hit;
@@ -217,15 +335,14 @@ function edgeSupport(quad, bin0, w, h) {
 }
 
 /**
- * A page border separates the paper from a visually different background.
- * Samples pairs of points just inside / just outside each side and returns
- * the mean luminance difference. Inner content (a table or a text block on a
- * full-frame page) has paper on both sides → tiny difference → rejected.
+ * Samples pairs of points just inside / just outside each side of the quad
+ * and returns the median brightness difference (signed: inside − outside).
+ * A real page border separates the paper from a visually different background.
  */
-function insideOutsideContrast(quad, gray, w, h) {
+function insideOutsideDiff(quad, gray, w, h) {
   const cx = (quad[0].x + quad[1].x + quad[2].x + quad[3].x) / 4;
   const cy = (quad[0].y + quad[1].y + quad[2].y + quad[3].y) / 4;
-  const off = Math.max(5, Math.round(Math.min(w, h) * 0.013));
+  const off = Math.max(5, Math.round(Math.min(w, h) * 0.014));
   const inside = [];
   const outside = [];
   for (let s = 0; s < 4; s++) {
@@ -233,8 +350,8 @@ function insideOutsideContrast(quad, gray, w, h) {
     let nx = (a.x + b.x) / 2 - cx, ny = (a.y + b.y) / 2 - cy;
     const nl = Math.hypot(nx, ny) || 1;
     nx /= nl; ny /= nl;
-    for (let k = 0; k < 12; k++) {
-      const t = 0.1 + (0.8 * k) / 11;
+    for (let k = 0; k < 10; k++) {
+      const t = 0.1 + (0.8 * k) / 9;
       const px = a.x + (b.x - a.x) * t, py = a.y + (b.y - a.y) * t;
       const ox = Math.round(px + nx * off), oy = Math.round(py + ny * off);
       const ix = Math.round(px - nx * off), iy = Math.round(py - ny * off);
@@ -245,13 +362,11 @@ function insideOutsideContrast(quad, gray, w, h) {
     }
   }
   const cnt = inside.length;
-  if (!cnt) return { meanDiff: 0, count: 0 };
-  // Median makes the test robust against grid lines / text that the inner
-  // sample ring happens to cross (a table on paper has paper outside too).
+  if (!cnt) return { diff: 0, absDiff: 0, count: 0 };
   inside.sort((p, q) => p - q);
   outside.sort((p, q) => p - q);
   const medIn = inside[cnt >> 1], medOut = outside[cnt >> 1];
-  return { meanDiff: Math.abs(medIn - medOut), count: cnt };
+  return { diff: medIn - medOut, absDiff: Math.abs(medIn - medOut), count: cnt };
 }
 
 /**
@@ -270,14 +385,14 @@ function refineQuad(quad, bin0, w, h) {
     const ux = dx / L, uy = dy / L;
     const tau = Math.max(3, 0.022 * L);
     const pts = [];
-    // Scan only the bounding box of the side (inflated by tau).
     const x0 = Math.max(0, Math.floor(Math.min(A.x, B.x) - tau));
     const x1 = Math.min(w - 1, Math.ceil(Math.max(A.x, B.x) + tau));
     const y0 = Math.max(0, Math.floor(Math.min(A.y, B.y) - tau));
     const y1 = Math.min(h - 1, Math.ceil(Math.max(A.y, B.y) + tau));
     for (let y = y0; y <= y1; y++) {
+      const row = y * w;
       for (let x = x0; x <= x1; x++) {
-        if (!bin0[y * w + x]) continue;
+        if (!bin0[row + x]) continue;
         const rx = x - A.x, ry = y - A.y;
         const t = (rx * ux + ry * uy) / L;
         if (t < 0.1 || t > 0.9) continue;
@@ -287,7 +402,6 @@ function refineQuad(quad, bin0, w, h) {
     }
     const n = pts.length / 2;
     if (n < 14) return quad; // not enough evidence: keep the coarse quad
-    // Iterative PCA line fit.
     let mx = 0, my = 0;
     for (let i = 0; i < pts.length; i += 2) { mx += pts[i]; my += pts[i + 1]; }
     mx /= n; my /= n;
@@ -296,7 +410,7 @@ function refineQuad(quad, bin0, w, h) {
     for (let iter = 0; iter < 2; iter++) {
       let sxx = 0, syy = 0, sxy = 0, cnt = 0;
       let sx = 0, sy = 0;
-      let c = Math.cos(angle), sn = Math.sin(angle);
+      const c = Math.cos(angle), sn = Math.sin(angle);
       for (let i = 0; i < pts.length; i += 2) {
         const px = pts[i] - cx, py = pts[i + 1] - cy;
         const perp = Math.abs(-sn * px + c * py);
@@ -307,16 +421,13 @@ function refineQuad(quad, bin0, w, h) {
       const ox = sx / cnt, oy = sy / cnt;
       sxx = sxx / cnt - ox * ox; syy = syy / cnt - oy * oy; sxy = sxy / cnt - ox * oy;
       angle = 0.5 * Math.atan2(2 * sxy, sxx - syy);
-      // shift line origin to the inlier centroid
       cx += ox; cy += oy;
     }
-    // Normal form: nx * x + ny * y = d
     const c = Math.cos(angle), sn = Math.sin(angle);
     const nx = -sn, ny = c;
     lines.push({ nx, ny, d: nx * cx + ny * cy });
   }
   const corners = [];
-  // corner i = intersection of side (i+3)%4 and side i
   for (let i = 0; i < 4; i++) {
     const l1 = lines[(i + 3) % 4], l2 = lines[i];
     const det = l1.nx * l2.ny - l2.nx * l1.ny;
@@ -331,71 +442,17 @@ function refineQuad(quad, bin0, w, h) {
   return corners;
 }
 
-function fullFrame(sw, sh, source = 'full') {
-  return {
-    quad: [{ x: 0, y: 0 }, { x: sw, y: 0 }, { x: sw, y: sh }, { x: 0, y: sh }],
-    confidence: 0,
-    areaRatio: 1,
-    source,
-  };
-}
+/* ------------------------------------------------------------ components */
 
 /**
- * Detect the document quadrilateral in `raster`.
- * @returns {{quad: {x:number,y:number}[], confidence:number, areaRatio:number, source:string}}
+ * 8-connected components of a binary plane. Returns the bounding-box records
+ * in `out` (reused array), clears `label` first.
  */
-export function detectQuad(raster, opts = {}) {
-  const maxSide = opts.maxSide ?? 720;
-  const { width: sw, height: sh } = raster;
-  if (sw < 32 || sh < 32) return fullFrame(sw, sh);
-  const scale = Math.min(1, maxSide / Math.max(sw, sh));
-  const w = Math.max(32, Math.round(sw * scale));
-  const h = Math.max(32, Math.round(sh * scale));
-
-  let gray;
-  if (scale < 0.999) {
-    gray = resizeGray(toGray(raster), sw, sh, w, h);
-  } else {
-    const g = toGray(raster);
-    gray = new Float32Array(w * h);
-    gray.set(g);
-  }
-  const smooth = blur3Gray(gray, w, h);
-
-  // --- Sobel gradient magnitude -------------------------------------------
-  const mag = new Uint16Array(w * h);
-  const hist = new Uint32Array(256);
-  for (let y = 1; y < h - 1; y++) {
-    const r0 = (y - 1) * w, r1 = y * w, r2 = (y + 1) * w;
-    for (let x = 1; x < w - 1; x++) {
-      const a = smooth[r0 + x - 1], b = smooth[r0 + x], c = smooth[r0 + x + 1];
-      const d = smooth[r1 + x - 1], f = smooth[r1 + x + 1];
-      const g2 = smooth[r2 + x - 1], h2 = smooth[r2 + x], i = smooth[r2 + x + 1];
-      const gx = (c + 2 * f + i) - (a + 2 * d + g2);
-      const gy = (g2 + 2 * h2 + i) - (a + 2 * b + c);
-      const m = Math.abs(gx) + Math.abs(gy);
-      mag[r1 + x] = m;
-      hist[m > 255 ? 255 : m]++;
-    }
-  }
-  // Otsu on gradient magnitude, with a floor that rejects sensor noise and
-  // paper texture.
-  let thr = otsuFromHist(hist);
-  thr = Math.max(thr, opts.minGradient ?? 36);
-
-  const bin0 = new Uint8Array(w * h);
-  for (let i = 0; i < bin0.length; i++) if (mag[i] > thr) bin0[i] = 1;
-
-  // Dilate twice so broken document borders connect into one component.
-  let bin = dilate3(bin0, w, h);
-  bin = dilate3(bin, w, h);
-
-  // --- Connected components (8-connectivity) -------------------------------
-  const label = new Int32Array(w * h);
-  const stack = new Int32Array(w * h);
-  const comps = [];
+function components(bin, w, h, label, stack, out) {
+  legendReset(label, w * h);
+  out.length = 0;
   let nextLabel = 0;
-  for (let i = 0; i < bin.length; i++) {
+  for (let i = 0; i < w * h; i++) {
     if (!bin[i] || label[i]) continue;
     const L = ++nextLabel;
     let sp = 0;
@@ -405,7 +462,8 @@ export function detectQuad(raster, opts = {}) {
     while (sp > 0) {
       const p = stack[--sp];
       count++;
-      const px = p % w, py = (p - px) / w;
+      const px = p % w;
+      const py = (p - px) / w;
       if (px < minX) minX = px;
       if (px > maxX) maxX = px;
       if (py < minY) minY = py;
@@ -420,86 +478,295 @@ export function detectQuad(raster, opts = {}) {
         }
       }
     }
-    comps.push({ label: L, count, minX, maxX, minY, maxY, bboxArea: (maxX - minX + 1) * (maxY - minY + 1) });
+    out.push({ label: L, count, minX, maxX, minY, maxY, bboxArea: (maxX - minX + 1) * (maxY - minY + 1) });
   }
+  return out;
+}
 
-  // Rank candidates by bounding-box area (a document border spans the page).
+function legendReset(label, n) { label.fill(0, 0, n); }
+
+function boundaryPoints(label, comp, w, h) {
+  const pts = [];
+  const L = comp.label;
+  for (let y = comp.minY; y <= comp.maxY; y++) {
+    const row = y * w;
+    for (let x = comp.minX; x <= comp.maxX; x++) {
+      const i = row + x;
+      if (label[i] !== L) continue;
+      const boundary =
+        x === 0 || y === 0 || x === w - 1 || y === h - 1 ||
+        label[i - 1] !== L || label[i + 1] !== L ||
+        label[i - w] !== L || label[i + w] !== L;
+      if (boundary) pts.push([x, y]);
+    }
+  }
+  return pts;
+}
+
+/** Convex hull → 4-corner polygon (RDP / reduced / min-area rect). */
+function pointsToQuad(pts, w, h) {
+  let sample = pts;
+  if (pts.length > 1500) {
+    const stride = Math.ceil(pts.length / 1500);
+    sample = [];
+    for (let i = 0; i < pts.length; i += stride) sample.push(pts[i]);
+  }
+  const hull = convexHull(sample);
+  if (hull.length < 4) return null;
+  const perim = polygonPerimeter(hull);
+
+  let poly = null;
+  let method = 'quad';
+  for (const frac of [0.006, 0.01, 0.015, 0.022, 0.03, 0.045, 0.065, 0.09, 0.12]) {
+    const approx = rdpClosed(hull, frac * perim);
+    if (approx.length === 4) { poly = approx; method = 'quad'; break; }
+    if (approx.length < 8 && approx.length > 4) { poly = approx; method = 'reduced'; }
+  }
+  if (!poly) {
+    poly = minAreaRect(hull);
+    method = 'rect';
+  } else if (method === 'reduced') {
+    poly = reduceToFour(poly);
+  }
+  if (!poly || poly.length !== 4) return null;
+
+  let quad = orderCorners(poly.map((p) => ({ x: p[0], y: p[1] })));
+  quad = clampQuad(quad, w - 1, h - 1);
+  if (!isConvexQuad(quad) || !quadAngleOk(quad)) return null;
+  return { quad, method };
+}
+
+/** True when at least two corners sit on the frame border (the shape is the
+ *  frame / background boundary, not a page lying inside the viewfinder). */
+function touchesFrame(quad, w, h) {
+  const mx = w * 0.015, my = h * 0.015;
+  let n = 0;
+  for (const p of quad) {
+    if (p.x <= mx || p.x >= w - 1 - mx || p.y <= my || p.y >= h - 1 - my) n++;
+  }
+  return n >= 2;
+}
+
+function quadAspectOk(quad) {
+  const wTop = dist(quad[0], quad[1]), wBot = dist(quad[3], quad[2]);
+  const hLeft = dist(quad[0], quad[3]), hRight = dist(quad[1], quad[2]);
+  const avgW = (wTop + wBot) / 2, avgH = (hLeft + hRight) / 2;
+  const aspect = Math.max(avgW, avgH) / Math.max(1, Math.min(avgW, avgH));
+  return aspect <= 5 && aspect >= 0.2;
+}
+
+// A quad covering (almost) the whole frame brings nothing over the raw frame.
+const MAX_CROP_AREA = 0.965;
+
+function fullFrame(sw, sh, source = 'full') {
+  return {
+    quad: [{ x: 0, y: 0 }, { x: sw, y: 0 }, { x: sw, y: sh }, { x: 0, y: sh }],
+    confidence: 0,
+    areaRatio: 1,
+    source,
+  };
+}
+
+function toSource(cand, scale, sw, sh) {
+  const inv = 1 / scale;
+  const quad = cand.quad.map((p) => ({
+    x: Math.max(0, Math.min(sw, p.x * inv)),
+    y: Math.max(0, Math.min(sh, p.y * inv)),
+  }));
+  return { quad, confidence: Math.min(1, cand.conf), areaRatio: cand.areaRatio, source: cand.method };
+}
+
+/* ------------------------------------------------------- strategy 1: edges */
+
+function gradientCandidate(S, w, h, opts, compsOut) {
+  const { gray, tmpF, smooth, mag, hist, bin0, bin, tmpB, label, stack } = S;
+  blur3(gray, w, h, tmpF, smooth);
+
+  hist.fill(0);
+  for (let y = 1; y < h - 1; y++) {
+    const r0 = (y - 1) * w, r1 = y * w, r2 = (y + 1) * w;
+    for (let x = 1; x < w - 1; x++) {
+      const a = smooth[r0 + x - 1], b = smooth[r0 + x], c = smooth[r0 + x + 1];
+      const d = smooth[r1 + x - 1], f = smooth[r1 + x + 1];
+      const g2 = smooth[r2 + x - 1], h2 = smooth[r2 + x], i = smooth[r2 + x + 1];
+      const m = Math.abs((c + 2 * f + i) - (a + 2 * d + g2)) + Math.abs((g2 + 2 * h2 + i) - (a + 2 * b + c));
+      mag[r1 + x] = m;
+      hist[m > 255 ? 255 : m]++;
+    }
+  }
+  const thr = Math.max(otsuFromHist(hist), opts.minGradient ?? 30);
+  for (let i = 0; i < w * h; i++) bin0[i] = mag[i] > thr ? 1 : 0;
+
+  // Dilate twice so broken document borders connect into one component.
+  dilate3(bin0, w, h, tmpB, bin);
+  dilate3(bin, w, h, tmpB, bin);
+
+  components(bin, w, h, label, stack, compsOut);
   const frameArea = w * h;
-  const candidates = comps
-    .filter((c) => c.bboxArea >= frameArea * 0.04 && c.bboxArea <= frameArea * 1.01 && c.count >= 30)
+  const cands = compsOut
+    .filter((c) => c.bboxArea >= frameArea * 0.04 && c.bboxArea <= frameArea * 1.01 && c.count >= 28)
     .sort((a, b) => b.bboxArea - a.bboxArea)
-    .slice(0, 3);
+    .slice(0, 2);
 
-  for (const comp of candidates) {
-    // Collect boundary pixels of this component.
-    const pts = [];
-    const L = comp.label;
-    for (let y = comp.minY; y <= comp.maxY; y++) {
-      for (let x = comp.minX; x <= comp.maxX; x++) {
-        const i = y * w + x;
-        if (label[i] !== L) continue;
-        const boundary =
-          x === 0 || y === 0 || x === w - 1 || y === h - 1 ||
-          label[i - 1] !== L || label[i + 1] !== L || label[i - w] !== L || label[i + w] !== L;
-        if (boundary) pts.push([x, y]);
-      }
-    }
+  let best = null;
+  for (const comp of cands) {
+    const pts = boundaryPoints(label, comp, w, h);
     if (pts.length < 12) continue;
-    const hull = convexHull(pts);
-    if (hull.length < 4) continue;
-    const perim = polygonPerimeter(hull);
-
-    // 1) Douglas–Peucker with progressively looser tolerance.
-    let poly = null;
-    let method = 'quad';
-    for (const frac of [0.008, 0.012, 0.018, 0.025, 0.035, 0.05, 0.07, 0.09]) {
-      const approx = rdpClosed(hull, frac * perim);
-      if (approx.length === 4) { poly = approx; method = 'quad'; break; }
-      if (approx.length < 8 && approx.length > 4) { poly = approx; method = 'reduced'; }
-    }
-    if (!poly) {
-      poly = minAreaRect(hull);
-      method = 'rect';
-    } else if (method === 'reduced') {
-      poly = reduceToFour(poly);
-    }
-    if (!poly || poly.length !== 4) continue;
-
-    let quad = orderCorners(poly.map((p) => ({ x: p[0], y: p[1] })));
-    quad = clampQuad(quad, w - 1, h - 1);
-    if (!isConvexQuad(quad)) continue;
-    if (!quadAngleOk(quad)) continue;
+    const pq = pointsToQuad(pts, w, h);
+    if (!pq) continue;
+    const { quad, method } = pq;
+    if (!quadAspectOk(quad)) continue;
     const areaRatio = quadArea(quad) / frameArea;
-    if (areaRatio < 0.05) continue;
-    // Document-like aspect ratio (long receipts may be narrow, but a 6:1
-    // strip is a table row, not a page).
-    const wTop = dist(quad[0], quad[1]), wBot = dist(quad[3], quad[2]);
-    const hLeft = dist(quad[0], quad[3]), hRight = dist(quad[1], quad[2]);
-    const avgW = (wTop + wBot) / 2, avgH = (hLeft + hRight) / 2;
-    const aspect = Math.max(avgW, avgH) / Math.max(1, Math.min(avgW, avgH));
-    if (aspect > 5 || aspect < 0.2) continue;
+    if (areaRatio < 0.05 || areaRatio > MAX_CROP_AREA) continue;
+    if (touchesFrame(quad, w, h)) continue;
     const support = edgeSupport(quad, bin0, w, h);
-    // Reject inner content that does not separate paper from background.
-    const contrast = insideOutsideContrast(quad, smooth, w, h);
-    if (contrast.count >= 8 && contrast.meanDiff < (opts.minBoundaryContrast ?? 16)) continue;
-    // A quad covering (almost) the whole frame is only accepted when it is
-    // really the page border; it brings little benefit over the raw frame.
+    const contrast = insideOutsideDiff(quad, smooth, w, h);
+    // A real page is brighter than what surrounds it. Inner boxes / tables on
+    // a full-frame page are darker → negative diff → rejected.
+    if (contrast.count >= 8 && contrast.diff < (opts.minBoundaryContrast ?? 22)) continue;
     let conf = support;
     if (method === 'reduced') conf *= 0.9;
     if (method === 'rect') conf *= 0.75;
-    if (areaRatio > 0.985) conf *= 0.6;
-
-    if (conf >= (opts.minConfidence ?? 0.32)) {
-      quad = refineQuad(quad, bin0, w, h);
-      const inv = 1 / scale;
-      const srcQuad = quad.map((p) => ({
-        x: Math.max(0, Math.min(sw, p.x * inv)),
-        y: Math.max(0, Math.min(sh, p.y * inv)),
-      }));
-      return { quad: srcQuad, confidence: Math.min(1, conf), areaRatio, source: method, support };
+    if (conf < (opts.minConfidence ?? 0.28)) continue;
+    if (!best || conf > best.conf) {
+      const refined = refineQuad(quad, bin0, w, h);
+      best = { quad: refined, conf, areaRatio, method, support };
     }
   }
-  return fullFrame(sw, sh);
+  return best;
+}
+
+/* ------------------------------------------------- strategy 2: paper region */
+
+function brightCandidate(S, w, h, opts, compsOut) {
+  const { gray, chroma, score, hist, tmpB, tmpC, mask, label, stack } = S;
+  const n = w * h;
+
+  // "Paperness": white paper is bright and has little colour; wooden desks,
+  // skin, fabric etc. lose points for saturation while grey tiles lose for
+  // being darker.
+  hist.fill(0);
+  for (let i = 0; i < n; i++) {
+    let s = (gray[i] - ((chroma[i] * 4) / 5)) | 0;
+    if (s < 0) s = 0;
+    score[i] = s;
+    hist[s]++;
+  }
+  const thr = otsuFromHist(hist);
+  let total = 0, sum = 0, cLow = 0, sLow = 0, cHigh = 0, sHigh = 0;
+  for (let v = 0; v < 256; v++) {
+    const c = hist[v];
+    total += c; sum += v * c;
+    if (v <= thr) { cLow += c; sLow += v * c; } else { cHigh += c; sHigh += v * c; }
+  }
+  if (!cLow || !cHigh) return null;
+  const fracHigh = cHigh / total;
+  const diff = sHigh / cHigh - sLow / cLow;
+  if (diff < 12) return null;             // not a two-class scene
+  if (fracHigh < 0.05 || fracHigh > 0.95) return null;
+
+  for (let i = 0; i < n; i++) mask[i] = score[i] > thr ? 1 : 0;
+  // Morphological opening (2 square passes) removes text strokes / specks.
+  erode3(mask, w, h, tmpB, tmpC);
+  erode3(tmpC, w, h, tmpB, mask);
+  dilate3(mask, w, h, tmpB, tmpC);
+  dilate3(tmpC, w, h, tmpB, mask);
+
+  components(mask, w, h, label, stack, compsOut);
+  const frameArea = n;
+  const big = compsOut
+    .filter((c) => c.count >= frameArea * 0.05 && c.bboxArea <= frameArea * 0.995 && c.count >= c.bboxArea * 0.5)
+    .sort((a, b) => b.count - a.count)
+    .slice(0, 1);
+  if (!big.length) return null;
+
+  // Hysteresis: grow the bright seed into slightly darker (shadowed) paper
+  // pixels that are connected to it, so a page in uneven light is not cut in
+  // half. `lowThr` sits between the shadowed-paper level and the background.
+  const lowThr = Math.max(1, thr - Math.max(6, Math.min(16, Math.round(diff * 0.25))));
+  if (lowThr < thr) {
+    const seed = big[0];
+    const L = seed.label;
+    let sp = 0;
+    for (let y = seed.minY; y <= seed.maxY; y++) {
+      const row = y * w;
+      for (let x = seed.minX; x <= seed.maxX; x++) {
+        const i = row + x;
+        if (label[i] === L) stack[sp++] = i;
+      }
+    }
+    let count = 0, minX = w, maxX = 0, minY = h, maxY = 0;
+    while (sp > 0) {
+      const p = stack[--sp];
+      count++;
+      const px = p % w, py = (p - px) / w;
+      if (px < minX) minX = px;
+      if (px > maxX) maxX = px;
+      if (py < minY) minY = py;
+      if (py > maxY) maxY = py;
+      if (px > 0 && label[p - 1] !== L && score[p - 1] > lowThr) { label[p - 1] = L; stack[sp++] = p - 1; }
+      if (px < w - 1 && label[p + 1] !== L && score[p + 1] > lowThr) { label[p + 1] = L; stack[sp++] = p + 1; }
+      if (py > 0 && label[p - w] !== L && score[p - w] > lowThr) { label[p - w] = L; stack[sp++] = p - w; }
+      if (py < h - 1 && label[p + w] !== L && score[p + w] > lowThr) { label[p + w] = L; stack[sp++] = p + w; }
+    }
+    big[0] = { label: L, count, minX, maxX, minY, maxY, bboxArea: (maxX - minX + 1) * (maxY - minY + 1) };
+  }
+
+  const pts = boundaryPoints(label, big[0], w, h);
+  if (pts.length < 12) return null;
+  const pq = pointsToQuad(pts, w, h);
+  if (!pq) return null;
+  const { quad, method } = pq;
+  if (!quadAspectOk(quad)) return null;
+  if (touchesFrame(quad, w, h)) return null; // page runs out of frame / merged with background
+  const areaRatio = quadArea(quad) / frameArea;
+  if (areaRatio < 0.06 || areaRatio > MAX_CROP_AREA) return null;
+  // The paper must be clearly brighter than its surroundings.
+  const contrast = insideOutsideDiff(quad, gray, w, h);
+  if (contrast.count >= 8 && contrast.diff < 8) return null;
+
+  const support = edgeSupport(quad, mask, w, h);
+  const fill = Math.min(1, big[0].count / Math.max(1, big[0].bboxArea));
+  let conf = 0.52 + 0.26 * Math.min(1, contrast.diff / 70) + 0.14 * fill + 0.08 * support;
+  if (method === 'rect') conf *= 0.9;
+  if (conf < (opts.minConfidence ?? 0.28)) return null;
+  return { quad, conf, areaRatio, method: 'bright', support };
+}
+
+/**
+ * Detect the document quadrilateral in `raster`.
+ * @param {{width:number,height:number,data:Uint8ClampedArray}} raster
+ * @param {{maxSide?:number, minConfidence?:number, bright?:boolean}} [opts]
+ * @returns {{quad: {x:number,y:number}[], confidence:number, areaRatio:number, source:string}}
+ */
+export function detectQuad(raster, opts = {}) {
+  const maxSide = opts.maxSide ?? 480;
+  const { width: sw, height: sh } = raster;
+  if (sw < 32 || sh < 32) return fullFrame(sw, sh);
+  const scale = Math.min(1, maxSide / Math.max(sw, sh));
+  const w = Math.max(32, Math.round(sw * scale));
+  const h = Math.max(32, Math.round(sh * scale));
+  const S = scratch(w * h);
+  samplePlanes(raster, w, h, S.gray, S.chroma);
+
+  const comps = [];
+  let best = null;
+
+  // Strategy 1 first: when a real paper border is found by its gradient
+  // edges it is sub-pixel accurate and cheap, so the second strategy is
+  // skipped entirely (this is the fast path taken on most frames).
+  try {
+    best = gradientCandidate(S, w, h, opts, comps);
+  } catch (e) { /* fall through to the paper-region strategy */ }
+
+  if (!best && opts.bright !== false) {
+    try {
+      best = brightCandidate(S, w, h, opts, comps);
+    } catch (e) { /* no candidate */ }
+  }
+
+  if (!best) return fullFrame(sw, sh);
+  return toSource(best, scale, sw, sh);
 }
 
 export { dist };
