@@ -2,6 +2,25 @@
 
 All notable changes to **Document Scanner** are documented here.
 
+## v1.3.0 — 2026-12-18
+
+0.5× ultra-wide zoom, and captures that crop exactly what the yellow box framed.
+
+### Added
+- **0.5× zoom stop** — the zoom row is now **0.5× / 1× / 2× / 3× / 5×**:
+  - when the camera's `zoom` capability range starts below 1× (e.g. `min = 0.5`, common on phones whose HAL exposes the ultra-wide lens through zoom ratio), the sub-1× stop is shown and driven natively through `applyConstraints` (a non-standard minimum such as 0.6× also gets its own rounded stop);
+  - when the HAL only exposes ≥ 1× but the phone has a separate ultra-wide rear camera, the scanner probes the other rear cameras once at startup (comparing 40×30 luma frames to find the camera with a wider field of view) and adds a **0.5×** stop that switches to that lens; if no wider lens is found nothing is shown and nothing changes;
+  - `setZoom` / pinch / capture all understand the ultra-wide lens (native view at 0.5×, torch state reset, tracking restarted).
+
+### Fixed
+- **Capture now crops along the live quad shown on screen** — previously the still-image detector silently overrode the preview quad whenever its confidence passed 0.25, which on close-up photos of a large sheet produced a square, skewed page full of desk. The live quad is now mapped into the captured photo through a field-of-view-aware "contain" transform (handles 4:3 stills vs 16:9 previews, digital-zoom centre crops and ultra-wide lens switches) and wins when the two disagree; the still detector is only used as a refinement when it agrees within ~4.5% of the diagonal, or when no live quad exists.
+- **Detector no longer pins corners to the viewfinder frame** — boundary pixels on the frame border (where the page was cut off) are excluded from the RANSAC line fit, and extrapolated corners (paper running off-screen) are kept instead of being clamped onto the frame edge. A sheet that fills the frame is now warped along its real edges.
+- Still-image detection rejects wild corner extrapolations (> 15% outside the frame) before using them as page corners.
+
+### Tests
+- New `tests/zoom.test.mjs`: stop planning for `zoom.min = 0.5`, non-standard sub-1× minima, clipped hardware ranges and the ultra-wide-lens stop (25 Node tests total).
+- Hard-scene CV test now expects the true extrapolated corner outside the frame; E2E re-run end to end (captures carry the live-crop corners, zoom stops, OCR double-layer PDF, ZIP).
+
 ## v1.2.0 — 2026-12-18
 
 Edge detection that actually hugs the page, camera zoom on every phone, and PWA self-updates.

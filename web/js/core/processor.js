@@ -49,6 +49,12 @@ function detectOnCanvas(canvas, previewSide = 720) {
   pc.width = 0; pc.height = 0;
   const d = detectQuad(raster, { maxSide: 480 });
   if (!d || !(d.confidence > 0.25) || d.source === 'full') return null;
+  // Corners may extrapolate slightly past the frame when the page touches an
+  // edge, but reject wild extrapolation that would warp the wrong region.
+  for (const p of d.quad) {
+    if (!Number.isFinite(p.x) || !Number.isFinite(p.y)) return null;
+    if (p.x < -0.15 * pw || p.x > 1.15 * pw || p.y < -0.15 * ph || p.y > 1.15 * ph) return null;
+  }
   const kx = canvas.width / pw, ky = canvas.height / ph;
   return {
     quad: d.quad.map((p) => ({ x: Math.round(p.x * kx), y: Math.round(p.y * ky) })),
@@ -106,12 +112,14 @@ export async function createPageFromPhoto(blob, {
     bilevel: false,
     thumb: '',
     detected: false,
+    detConfidence: 0,
     ocrLangs: [],
     createdAt: Date.now(),
   };
   if (page.autoCrop && src.det) {
     page.corners = src.det.quad;
     page.detected = true;
+    page.detConfidence = src.det.confidence || 0;
   }
   page._sourceBlob = src.blob; // transient, persisted by the caller
   return page;

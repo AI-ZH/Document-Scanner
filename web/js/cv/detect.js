@@ -569,10 +569,9 @@ function fullFrame(sw, sh, source = 'full') {
 
 function toSource(cand, scale, sw, sh) {
   const inv = 1 / scale;
-  const quad = cand.quad.map((p) => ({
-    x: Math.max(0, Math.min(sw, p.x * inv)),
-    y: Math.max(0, Math.min(sh, p.y * inv)),
-  }));
+  // Keep extrapolated corners (a page running past the viewfinder): clamping
+  // them onto the frame border would bend the quad and warp the wrong region.
+  const quad = cand.quad.map((p) => ({ x: p.x * inv, y: p.y * inv }));
   return { quad, confidence: Math.min(1, cand.conf), areaRatio: cand.areaRatio, source: cand.method };
 }
 
@@ -679,8 +678,12 @@ function outerBoundary(label, comp, w, h, ext, stack) {
     for (let x = comp.minX; x <= comp.maxX; x++) {
       const i = row + x;
       if (label[i] !== L) continue;
-      if (x === 0 || y === 0 || x === w - 1 || y === h - 1 ||
-          ext[i - 1] || ext[i + 1] || ext[i - w] || ext[i + w]) pts.push(x, y);
+      // Pixels on the frame border are where the page was cut off by the
+      // viewfinder, not a real paper edge. Feeding them to RANSAC lets the
+      // frame border win as a "page side" and pushes corners onto the frame
+      // (a close-up sheet then warps into a skewed, half-desk image).
+      if (x === 0 || y === 0 || x === w - 1 || y === h - 1) continue;
+      if (ext[i - 1] || ext[i + 1] || ext[i - w] || ext[i + w]) pts.push(x, y);
     }
   }
   return pts;
@@ -927,7 +930,7 @@ function brightCandidate(S, w, h, opts, compsOut) {
     const conf = 0.58 * step + 0.30 * cConf + 0.12 * Math.min(1, areaRatio / 0.4);
     if (conf < minConf) continue;
     if (!best || conf > best.conf) {
-      best = { quad: clampQuad(quad, w - 1, h - 1), conf, areaRatio, method: 'bright', support: step, fill };
+      best = { quad, conf, areaRatio, method: 'bright', support: step, fill };
     }
   }
 

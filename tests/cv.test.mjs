@@ -234,7 +234,9 @@ test('detectQuad handles wood grain, pale-strip leak and a page running off-fram
   const det = detectQuad(raster);
   assert.ok(det.source === 'bright' || det.source === 'quad', `source ${det.source}`);
   assert.ok(det.confidence > 0.5, `confidence ${det.confidence}`);
-  const truth = quad.map((p) => ({ x: Math.max(0, p.x), y: Math.max(0, p.y) }));
+  // Corner 3 lies outside the viewfinder: the detector extrapolates it along
+  // the fitted paper edges instead of pinning it onto the frame border.
+  const truth = quad;
   for (let i = 0; i < 4; i++) {
     const dx = det.quad[i].x - truth[i].x, dy = det.quad[i].y - truth[i].y;
     assert.ok(Math.hypot(dx, dy) < 10, `corner ${i} off by ${Math.hypot(dx, dy).toFixed(1)}px`);

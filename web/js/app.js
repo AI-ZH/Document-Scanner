@@ -18,7 +18,7 @@ import { exportPdf, exportImages } from './export/exporter.js';
 
 /* ------------------------------------------------------------------ state */
 
-const APP_VERSION = '1.2.0';
+const APP_VERSION = '1.3.0';
 const LS_SETTINGS = 'ds.settings';
 const STAGE_TEXT = {
   warp: 'stageWarp', trim: 'stageTrim', enhance: 'stageEnhance',
@@ -123,11 +123,35 @@ function quadAreaPx(q) {
   return Math.abs(a) / 2;
 }
 
+/** Largest corner displacement between two quads, relative to the image diagonal. */
+function quadMaxDeviation(a, b, w, h) {
+  const diag = Math.hypot(w, h) || 1;
+  let m = 0;
+  for (let i = 0; i < 4; i++) m = Math.max(m, Math.hypot(a[i].x - b[i].x, a[i].y - b[i].y) / diag);
+  return m;
+}
+
+/** Reject quads that fly far outside the photo (extrapolation gone wild). */
+function quadCornersSane(q, w, h, slack = 0.25) {
+  for (const p of q) {
+    if (!Number.isFinite(p.x) || !Number.isFinite(p.y)) return false;
+    if (p.x < -slack * w || p.x > (1 + slack) * w || p.y < -slack * h || p.y > (1 + slack) * h) return false;
+  }
+  return true;
+}
+
+/** Area of the quad after clamping its corners into the image bounds. */
+function quadClampedArea(q, w, h) {
+  const c = q.map((p) => ({ x: Math.max(0, Math.min(w, p.x)), y: Math.max(0, Math.min(h, p.y)) }));
+  return quadAreaPx(c);
+}
+
 /**
  * Decode a photo, store the original, detect corners and append a page to doc.
- * `hint` is the live quad tracked by the camera preview: when the still image
- * is too hard to analyse (low light, heavy shadow) the hint is mapped onto the
- * photo so the page still gets cropped along the edges the user saw on screen.
+ * `hint` is the live quad tracked by the camera preview, already mapped into
+ * the captured blob's pixel space by the scanner. What the user saw inside the
+ * yellow box is the primary crop; the still-image detector only overrides it
+ * when it agrees (then its sub-pixel accuracy is used as a refinement).
  */
 async function addPhotoToDoc(doc, blob, hint = null) {
   const autoCrop = state.settings.camAutoCrop !== false;
@@ -138,17 +162,33 @@ async function addPhotoToDoc(doc, blob, hint = null) {
     autoCrop,
     textCrop: true,
   });
-  if (autoCrop && !page.detected && hint && hint.quad && hint.quad.length === 4 && hint.videoW > 0 && hint.videoH > 0) {
-    const srcAspect = page.srcW / page.srcH;
-    const vidAspect = hint.videoW / hint.videoH;
-    if (Math.abs(srcAspect - vidAspect) / vidAspect < 0.08) {
-      const kx = page.srcW / hint.videoW, ky = page.srcH / hint.videoH;
-      const quad = hint.quad.map((p) => ({ x: Math.round(p.x * kx), y: Math.round(p.y * ky) }));
-      if (quadAreaPx(quad) >= page.srcW * page.srcH * 0.08) {
-        page.corners = quad;
-        page.detected = true;
+  if (autoCrop) {
+    const stillQuad = page.detected && page.corners && page.corners.length === 4 ? page.corners : null;
+    const stillConf = page.detConfidence || 0;
+    let hintQuad = null;
+    if (hint && hint.quad && hint.quad.length === 4 && hint.videoW > 0 && hint.videoH > 0) {
+      const srcAspect = page.srcW / page.srcH;
+      const vidAspect = hint.videoW / hint.videoH;
+      if (Math.abs(srcAspect - vidAspect) / vidAspect < 0.04) {
+        const kx = page.srcW / hint.videoW, ky = page.srcH / hint.videoH;
+        const quad = hint.quad.map((p) => ({ x: Math.round(p.x * kx), y: Math.round(p.y * ky) }));
+        // Zoomed captures can extrapolate corners well outside the cropped
+        // image (the page ran past the crop) — judge the visible part instead.
+        if (quadClampedArea(quad, page.srcW, page.srcH) >= page.srcW * page.srcH * 0.05
+            && quadCornersSane(quad, page.srcW, page.srcH, 0.6)) hintQuad = quad;
       }
     }
+    let use = null;
+    if (hintQuad && stillQuad) {
+      const dev = quadMaxDeviation(stillQuad, hintQuad, page.srcW, page.srcH);
+      // Agreeing still detection is a refinement of the live quad; a wildly
+      // different still quad is ignored — the live box is what the user framed.
+      if (dev <= 0.045 || (stillConf >= 0.85 && dev <= 0.08)) use = stillQuad;
+      else use = hintQuad;
+    } else if (hintQuad) use = hintQuad;
+    else if (stillQuad && quadClampedArea(stillQuad, page.srcW, page.srcH) >= page.srcW * page.srcH * 0.05) use = stillQuad;
+    if (use) { page.corners = use; page.detected = true; }
+    else { page.corners = null; page.detected = false; }
   }
   const origBlob = page._sourceBlob;
   delete page._sourceBlob;
