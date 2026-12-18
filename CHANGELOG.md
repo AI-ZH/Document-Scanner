@@ -2,6 +2,26 @@
 
 All notable changes to **Document Scanner** are documented here.
 
+## v1.4.0 — 2026-12-18
+
+Stepless zoom and zoomed-capture alignment fixes.
+
+### Added
+- **Continuous zoom slider** — under the quick stops (0.5× / 1× / 2× / 3× / 5×) there is now a draggable slider for arbitrary values (e.g. 1.4×, 2.7×), with a live value label and filled progress track. Two-finger pinch is finer (0.02 steps instead of 0.1) and no longer rebuilds the zoom row while gesturing, so the slider thumb is never replaced mid-drag.
+- Pinch works from the separate ultra-wide lens too: spreading fingers past the switch threshold returns to the main camera at the matching zoom.
+
+### Fixed
+- **Zoomed captures could shift the crop box on real phones** — when the still photo aspect differs from the preview stream (typically a 4:3 photo vs a 16:9 preview), digital zoom previously cropped the centre of the *whole photo*, while the live quad came from the centre crop of the *preview*; the vertical centre offset made the saved crop drift. The capture rectangle is now the preview's zoomed field of view mapped into still coordinates, and the live quad is transformed into exactly that output image.
+- **Edge detection while digitally zoomed** now analyses the same centre-cropped field the user sees (mapped back to full-frame coordinates), instead of the wider unzoomed frame where the paper occupies fewer pixels and desk edges can interfere.
+- Switching to the ultra-wide lens and back no longer resets the main zoom: the previous main-camera ratio is restored, hardware zoom is re-applied to the new track, and slider/pinch values requested during the asynchronous lens switch are queued instead of dropped.
+- The one-time ultra-wide probe no longer interrupts the stream after the user has manually zoomed, and its early-exit paths no longer reset zoom / tracking state.
+- Hardware zoom constraints from rapid slider/pinch movement are coalesced (trailing flush), and the final value is awaited before `takePhoto()`, so the captured still matches the requested ratio.
+- Full-resolution stills are decoded with explicit EXIF orientation handling (with a fallback for older browsers), matching the stored-photo pipeline.
+
+### Tests
+- New `sliderRange` unit coverage (digital / native sub-1× HAL / separate ultra-wide lens); 26 Node tests total.
+- E2E extended with a stepless slider drag (2.7×, no matching stop, value label) alongside the existing chip and 2× capture assertions; full suite green.
+
 ## v1.3.0 — 2026-12-18
 
 0.5× ultra-wide zoom, and captures that crop exactly what the yellow box framed.

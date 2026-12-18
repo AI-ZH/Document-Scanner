@@ -13,6 +13,8 @@
  *    lens, the scanner probes the other rear cameras once (comparing tiny
  *    frames to find the wider field of view) and offers a 0.5× stop that
  *    switches to that lens. If nothing wider is found the stop is not shown.
+ *  - Every range also has a draggable slider and two-finger pinch for
+ *    stepless zoom; hardware zoom requests are coalesced while gesturing.
  *  - Digital zoom is the always-available fallback: the preview is GPU-scaled
  *    with a CSS transform (no extra frames, no per-frame canvas work) and a
  *    capture crops the centre 1/zoom of the full-resolution still.
@@ -32,7 +34,7 @@ import { detectQuad } from '../cv/detect.js';
 import { icon, FILTER_ICONS } from './icons.js';
 import { t } from '../core/i18n.js';
 import { escapeHtml } from '../core/util.js';
-import { buildZoomStops, DIGITAL_STOPS, MAX_ZOOM } from '../core/zoom.js';
+import { buildZoomStops, sliderRange, DIGITAL_STOPS, MAX_ZOOM } from '../core/zoom.js';
 
 const FRAME_SIDE = 288;            // long side of the frame used for detection
 const DETECT_MS = 320;             // ~3 Hz while tracking (keeps the phone cool)
@@ -83,6 +85,12 @@ export class CameraScanner {
     this._probing = false;
     this._probeTimer = 0;
     this._pinch = null;
+    this._zoomKey = '';          // last rendered zoom-control structure
+    this._zoomDragging = false; // range slider pointer is down
+    this._zoomTimer = 0;        // trailing hardware-zoom constraint flush
+    this._hwPending = null;
+    this._mainZoom = 1;         // main-lens zoom to restore after ultra-wide
+    this._queuedZoom = null;    // zoom requested while a lens switch was in flight
     this.autoCrop = prefs.autoCrop !== false;
     this.autoCapture = !!prefs.autoCapture;
     this.filter = CAM_FILTERS.includes(prefs.filter) ? prefs.filter : 'auto';
@@ -131,7 +139,14 @@ export class CameraScanner {
           </div>
         </div>
         <div class="cam-bottom">
-          <div class="cam-zoom" role="group" aria-label="${escapeHtml(t('camZoom'))}" hidden></div>
+          <div class="cam-zoom" role="group" aria-label="${escapeHtml(t('camZoom'))}" hidden>
+            <div class="cam-zoom-chips"></div>
+            <div class="cam-zoom-slider-row">
+              <input class="cam-zoom-range" type="range" min="1" max="5" step="0.05" value="1"
+                     aria-label="${escapeHtml(t('camZoomSlider'))}">
+              <span class="cam-zoom-val" hidden>1.0×</span>
+            </div>
+          </div>
           <div class="cam-toggles">
             <button class="chip cam-autocrop ${this.autoCrop ? 'on' : ''}" aria-pressed="${this.autoCrop}">${icon('crop', 15)}<span>${escapeHtml(t('camAutoCrop'))}</span></button>
             <button class="chip cam-auto ${this.autoCapture ? 'on' : ''}" aria-pressed="${this.autoCapture}">${icon(this.autoCapture ? 'zap' : 'zapOff', 15)}<span>${escapeHtml(t(this.autoCapture ? 'camAutoOn' : 'camAutoOff'))}</span></button>
@@ -182,11 +197,32 @@ export class CameraScanner {
       const b = e.target.closest('.cam-zoom-btn');
       if (b) this.setZoom(parseFloat(b.dataset.zoom));
     });
+    // Continuous zoom slider (event delegation: the row is rebuilt when the
+    // lens / capabilities change, but the container itself stays).
+    el.zoom.addEventListener('input', (e) => {
+      const r = e.target.closest('.cam-zoom-range');
+      if (!r) return;
+      this._zoomDragging = true;
+      let v = parseFloat(r.value);
+      if (!Number.isFinite(v)) return;
+      // On a separate ultra-wide lens the only sub-1× position is the 0.5×
+      // stop; hold there until the drag crosses back into the main lens.
+      if (this.activeCam === 'wide' && v <= 0.62) { r.value = '0.5'; this._syncZoomUI(); return; }
+      this.setZoom(v);
+    });
+    const endSlider = (e) => {
+      if (!e.target.closest || !e.target.closest('.cam-zoom-range')) return;
+      this._zoomDragging = false;
+      this._syncZoomUI();
+    };
+    el.zoom.addEventListener('change', endSlider);
+    el.zoom.addEventListener('pointerup', endSlider);
+    el.zoom.addEventListener('pointercancel', endSlider);
     el.torch.addEventListener('click', () => this.toggleTorch());
     el.thumbBtn.addEventListener('click', () => { if (this.count > 0) this.handlers.onDone(); });
     // two-finger pinch zoom on the preview
     this._onTouchStart = (e) => {
-      if (e.touches.length === 2 && this.activeCam === 'main') {
+      if (e.touches.length === 2) {
         const [a, b] = e.touches;
         this._pinch = { d0: Math.max(1, Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY)), z0: this.zoom };
       } else if (e.touches.length < 2) this._pinch = null;
@@ -195,10 +231,12 @@ export class CameraScanner {
       if (!this._pinch || e.touches.length !== 2) return;
       const [a, b] = e.touches;
       const d = Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY);
-      const z = Math.max(1, Math.min(this.zoomMax, this._pinch.z0 * (d / this._pinch.d0)));
-      if (Math.abs(z - this.zoom) > 0.05) {
+      const z = this._pinch.z0 * (d / this._pinch.d0);
+      const minZ = this.activeCam === 'wide' ? 0.5 : this._zoomMin();
+      const clamped = Math.max(minZ, Math.min(this.zoomMax, z));
+      if (Math.abs(clamped - this.zoom) > 0.02) {
         if (e.cancelable) e.preventDefault();
-        this.setZoom(Math.round(z * 10) / 10);
+        this.setZoom(Math.round(clamped * 100) / 100);
       }
     };
     this._onTouchEnd = (e) => { if (e.touches.length < 2) this._pinch = null; };
@@ -264,17 +302,96 @@ export class CameraScanner {
     this._emitPrefs({ autoCapture: this.autoCapture });
   }
 
+  /** Minimum continuous zoom for the active lens (a separate UW lens is discrete). */
+  _zoomMin() {
+    if (this.activeCam === 'wide') return 0.5;
+    if (this.zoomMode === 'hw' && this.hwZoom) return Math.min(1, this.hwZoom.min);
+    return 1;
+  }
+
+  _sliderRange() {
+    return sliderRange(
+      { mode: this.zoomMode, hwZoom: this.hwZoom, zoomMax: this.zoomMax },
+      !!this.wideCam,
+    );
+  }
+
   _renderZoom() {
     const el = this.el.zoom;
     if (!el) return;
-    if (!this.running) { el.hidden = true; el.innerHTML = ''; return; }
+    if (!this.running) { el.hidden = true; el.innerHTML = ''; this._zoomKey = ''; return; }
     el.hidden = false;
-    const onStop = this.zoomStops.find((v) => Math.abs(v - this.zoom) < 0.06);
-    el.innerHTML = this.zoomStops.map((v) => {
-      const on = onStop === v;
-      return `<button class="cam-zoom-btn ${on ? 'on' : ''}" data-zoom="${v}" aria-pressed="${on}">${escapeHtml(String(+v.toFixed(1)))}×</button>`;
-    }).join('') + (onStop ? '' : `<span class="cam-zoom-val">${escapeHtml(this.zoom.toFixed(1))}×</span>`);
+    const range = this._sliderRange();
+    const key = JSON.stringify({
+      stops: this.zoomStops, mode: this.zoomMode,
+      min: range.min, max: range.max, wide: !!this.wideCam,
+    });
+    // Rebuild only when the stop set / lens capabilities actually change;
+    // per-gesture updates go through _syncZoomUI so the slider is not replaced
+    // while the user is dragging it.
+    if (key !== this._zoomKey) {
+      this._zoomKey = key;
+      el.innerHTML = `
+        <div class="cam-zoom-chips">${this.zoomStops.map((v) => `
+          <button class="cam-zoom-btn" data-zoom="${v}" aria-pressed="false">${escapeHtml(String(+v.toFixed(1)))}×</button>`).join('')}</div>
+        <div class="cam-zoom-slider-row">
+          <input class="cam-zoom-range" type="range" min="${range.min}" max="${range.max}" step="0.05" value="1"
+                 aria-label="${escapeHtml(t('camZoomSlider'))}">
+          <span class="cam-zoom-val" hidden></span>
+        </div>`;
+    }
     el.setAttribute('aria-label', t('camZoom'));
+    this._syncZoomUI();
+  }
+
+  /** Update chip highlight / slider position / value label without rebuild. */
+  _syncZoomUI() {
+    const el = this.el.zoom;
+    if (!el || el.hidden || !this.running) return;
+    const z = this.zoom;
+    const onStop = this.zoomStops.find((v) => Math.abs(v - z) < 0.06);
+    el.querySelectorAll('.cam-zoom-btn').forEach((b) => {
+      const on = parseFloat(b.dataset.zoom) === onStop;
+      b.classList.toggle('on', on);
+      b.setAttribute('aria-pressed', String(on));
+    });
+    const val = el.querySelector('.cam-zoom-val');
+    if (val) {
+      const show = this._zoomDragging || !onStop;
+      val.hidden = !show;
+      if (show) val.textContent = `${z.toFixed(1)}×`;
+    }
+    const r = el.querySelector('.cam-zoom-range');
+    if (r) {
+      const range = this._sliderRange();
+      if (r.min !== String(range.min)) r.min = String(range.min);
+      if (r.max !== String(range.max)) r.max = String(range.max);
+      if (!this._zoomDragging && document.activeElement !== r) r.value = String(z);
+      const span = range.max > range.min ? (z - range.min) / (range.max - range.min) : 0;
+      r.style.setProperty('--fill', `${Math.max(0, Math.min(1, span)) * 100}%`);
+      r.setAttribute('aria-valuetext', `${z.toFixed(1)}×`);
+    }
+  }
+
+  /** Coalesce rapid slider/pinch hardware-zoom requests (one constraint at rest). */
+  _scheduleHwZoom(z) {
+    this._hwPending = z;
+    if (this._zoomTimer) return;
+    this._zoomTimer = setTimeout(() => { this._zoomTimer = 0; this._flushHwZoom(); }, 70);
+  }
+
+  async _flushHwZoom() {
+    if (this._zoomTimer) { clearTimeout(this._zoomTimer); this._zoomTimer = 0; }
+    if (!this.track || this.zoomMode !== 'hw' || !this.hwZoom) { this._hwPending = null; return; }
+    const z = this._hwPending != null ? this._hwPending : this.zoom;
+    this._hwPending = null;
+    const hz = Math.max(this.hwZoom.min, Math.min(this.hwZoom.max, z));
+    try {
+      await this.track.applyConstraints({ advanced: [{ zoom: hz }] });
+    } catch (e) {
+      this._degradeToDigital();
+      this._renderZoom();
+    }
   }
 
   /** Digital zoom factor applied to the preview video element (1 = none). */
@@ -312,38 +429,32 @@ export class CameraScanner {
 
   async setZoom(v) {
     if (!this.running || !this.track || !Number.isFinite(v)) return;
-    if (this._switching || this._probing) return;
+    if (this._probing) return;
+    if (this._switching) { this._queuedZoom = v; return; }
     // 0.5× on a phone whose 0.5× lives on a separate ultra-wide lens.
-    if (this.wideCam && v <= 0.6) {
+    if (this.wideCam && v <= 0.62) {
       if (this.activeCam !== 'wide') {
-        const ok = await this._switchCamera('wide');
+        const ok = await this._switchCamera('wide', 0.5);
         if (!ok) return;
+      } else {
+        this.zoom = 0.5;
+        this._applyZoomVisual();
+        this._syncZoomUI();
       }
-      this.zoom = 0.5;
-      this._applyZoomVisual();
-      this._renderZoom();
       return;
     }
-    if (this.activeCam === 'wide') {
-      const ok = await this._switchCamera('main');
+    // Leaving the separate ultra-wide lens back toward the main camera.
+    if (this.activeCam === 'wide' && v > 0.62) {
+      const ok = await this._switchCamera('main', v);
       if (!ok) return;
+      return;
     }
-    const minZ = this.zoomMode === 'hw' && this.hwZoom ? this.hwZoom.min : 1;
+    const minZ = this._zoomMin();
     const z = Math.max(minZ, Math.min(this.zoomMax, v));
-    if (this.zoomMode === 'hw' && this.hwZoom) {
-      const hz = Math.max(this.hwZoom.min, Math.min(this.hwZoom.max, z));
-      try {
-        await this.track.applyConstraints({ advanced: [{ zoom: hz }] });
-        this.zoom = z;
-      } catch (e) {
-        this._degradeToDigital();
-        this.zoom = z;
-      }
-    } else {
-      this.zoom = z;
-    }
+    this.zoom = z;
     this._applyZoomVisual();
-    this._renderZoom();
+    this._syncZoomUI();
+    if (this.zoomMode === 'hw' && this.hwZoom && this.activeCam === 'main') this._scheduleHwZoom(z);
   }
 
   /* ---------------------------------------------------------- lifecycle */
@@ -408,11 +519,22 @@ export class CameraScanner {
     return true;
   }
 
-  /** Switch between the main rear lens and the discovered ultra-wide lens. */
-  async _switchCamera(which) {
+  /**
+   * Switch between the main rear lens and the discovered ultra-wide lens.
+   * @param {'main'|'wide'} which
+   * @param {number|null} [desiredZoom] zoom to apply after the switch
+   */
+  async _switchCamera(which, desiredZoom = null) {
     if (this._switching || this._probing || !this.running) return false;
     if (which === 'wide' && !this.wideCam) return false;
+    if (which === 'wide' && this.activeCam === 'main' && this.zoom > 0.62) {
+      this._mainZoom = this.zoom;
+    }
+    const target = desiredZoom != null
+      ? desiredZoom
+      : (which === 'wide' ? 0.5 : (this._mainZoom || 1));
     this._switching = true;
+    this._queuedZoom = null;
     try {
       if (this.stream) {
         for (const tr of this.stream.getTracks()) { try { tr.stop(); } catch { /* ignore */ } }
@@ -424,28 +546,37 @@ export class CameraScanner {
         return false;
       }
       this.activeCam = which;
+      this.zoom = target; // read by _setupTrackCaps(preserveZoom) during attach
       this.torchOn = false;
       this.el.torch?.classList.remove('on');
       this._resetTracking();
       const ok = await this._attachLiveStream(stream, true);
       if (!ok) { this.activeCam = 'main'; return false; }
-      this.zoom = which === 'wide' ? 0.5 : 1;
-      if (which === 'main' && this.zoomMode === 'hw' && this.hwZoom && this.hwZoom.min > 1.05) {
-        // keep the lens at its native field for 1×
-      }
       this._applyZoomVisual();
       this._renderZoom();
+      if (which === 'main' && this.zoomMode === 'hw' && this.hwZoom && this.zoom > 1.01) {
+        this._scheduleHwZoom(this.zoom);
+      }
       return true;
     } catch (e) {
       console.warn('[camera] lens switch failed:', e);
       try {
         this.activeCam = 'main';
+        this.zoom = this._mainZoom || 1;
         const st = await this._openStreamFor('main');
-        await this._attachLiveStream(st, false);
+        await this._attachLiveStream(st, true);
       } catch { /* ignore */ }
       return false;
     } finally {
       this._switching = false;
+      // A slider/pinch value arriving while the switch was opening wins.
+      if (this._queuedZoom != null && this.running && this.wantRunning) {
+        const q = this._queuedZoom;
+        this._queuedZoom = null;
+        setTimeout(() => { if (!this.destroyed) this.setZoom(q); }, 0);
+      } else {
+        this._queuedZoom = null;
+      }
     }
   }
 
@@ -513,6 +644,8 @@ export class CameraScanner {
   async _probeWideCam() {
     if (this._probing || this._switching || this.wideCam || !this.running) return;
     if (this.zoomMode === 'hw' && this.hwZoom && this.hwZoom.min <= 0.55) return; // 0.5× already native
+    // The user already framed a zoom level — don't interrupt the stream.
+    if ((this.zoom || 1) > 1.05 || this.activeCam !== 'main') return;
     if (!navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) return;
     this._probing = true;
     let torn = false;
@@ -567,13 +700,14 @@ export class CameraScanner {
         }
       } catch (e) { /* ignore */ }
       this._probing = false;
-      if (this.running && !this.destroyed) {
-        if (this.stream) {
-          this._setupTrackCaps(false);
-          this._applyZoomVisual();
-          this._renderZoom();
-          this._afterStart();
-        }
+      // Only re-initialise the pipeline when the probe actually replaced the
+      // stream; early exits (no extra lens / permission) must not reset zoom.
+      if (torn && this.running && !this.destroyed && this.stream) {
+        this.activeCam = 'main';
+        this._setupTrackCaps(false);
+        this._applyZoomVisual();
+        this._renderZoom();
+        this._afterStart();
       }
       if (this._pendingCapture && this.running && this.wantRunning && !this.destroyed) {
         this._pendingCapture = false;
@@ -610,6 +744,10 @@ export class CameraScanner {
     else this.zoom = this.activeCam === 'wide' ? 0.5 : Math.max(this.zoomMin, Math.min(this.zoomMax, this.zoom || 1));
     this._applyZoomVisual();
     this._renderZoom();
+    // A freshly opened track starts at 1× even when we preserved the zoom value.
+    if (preserveZoom && this.activeCam === 'main' && this.zoomMode === 'hw' && this.hwZoom && this.zoom > 1.01) {
+      this._scheduleHwZoom(this.zoom);
+    }
   }
 
   _showFallback() {
@@ -638,6 +776,7 @@ export class CameraScanner {
   destroy() {
     this.destroyed = true;
     clearTimeout(this._probeTimer); this._probeTimer = 0;
+    clearTimeout(this._zoomTimer); this._zoomTimer = 0;
     this.stop();
     window.removeEventListener('resize', this._onResize);
     document.removeEventListener('visibilitychange', this._onVis);
@@ -651,6 +790,10 @@ export class CameraScanner {
   }
 
   _stopStream() {
+    clearTimeout(this._zoomTimer); this._zoomTimer = 0;
+    this._hwPending = null;
+    this._queuedZoom = null;
+    this._zoomDragging = false;
     if (this.stream) {
       for (const tr of this.stream.getTracks()) { try { tr.stop(); } catch { /* ignore */ } }
     }
@@ -712,9 +855,17 @@ export class CameraScanner {
   _detectFrame() {
     const video = this.el.video;
     const vw = video.videoWidth, vh = video.videoHeight;
+    // Digital zoom is a centre crop: run CV on exactly the zoomed field so the
+    // paper fills the analysis frame and desktop outside the crop can't bias
+    // the edges. Detected points are mapped back to full-video coordinates.
+    const ds = this._digitalScale();
+    const cropW = ds > 1.01 ? vw / ds : vw;
+    const cropH = ds > 1.01 ? vh / ds : vh;
+    const cropX = (vw - cropW) / 2;
+    const cropY = (vh - cropH) / 2;
     let fw, fh;
-    if (vw >= vh) { fw = FRAME_SIDE; fh = Math.max(2, Math.round((vh / vw) * FRAME_SIDE)); }
-    else { fh = FRAME_SIDE; fw = Math.max(2, Math.round((vw / vh) * FRAME_SIDE)); }
+    if (cropW >= cropH) { fw = FRAME_SIDE; fh = Math.max(2, Math.round((cropH / cropW) * FRAME_SIDE)); }
+    else { fh = FRAME_SIDE; fw = Math.max(2, Math.round((cropW / cropH) * FRAME_SIDE)); }
     const fc = this.frameCanvas;
     if (fc.width !== fw || fc.height !== fh) {
       fc.width = fw; fc.height = fh;
@@ -723,15 +874,15 @@ export class CameraScanner {
       this.frameCtx.imageSmoothingQuality = 'medium';
     }
     const fctx = this.frameCtx || fc.getContext('2d', { willReadFrequently: true });
-    fctx.drawImage(video, 0, 0, fw, fh);
+    fctx.drawImage(video, cropX, cropY, cropW, cropH, 0, 0, fw, fh);
     const img = fctx.getImageData(0, 0, fw, fh);
     const raster = { width: fw, height: fh, data: img.data };
     const det = detectQuad(raster, { maxSide: FRAME_SIDE });
     const now = performance.now();
 
     if (det.confidence > 0.25 && det.source !== 'full') {
-      const kx = vw / fw, ky = vh / fh;
-      const q = det.quad.map((p) => ({ x: p.x * kx, y: p.y * ky }));
+      const kx = cropW / fw, ky = cropH / fh;
+      const q = det.quad.map((p) => ({ x: cropX + p.x * kx, y: cropY + p.y * ky }));
       const diag = Math.hypot(vw, vh);
       if (this.quad) {
         let dev = 0;
@@ -878,6 +1029,9 @@ export class CameraScanner {
     this.el.busy.hidden = false;
     this._flash();
     try {
+      // Make sure the latest hardware zoom constraint reached the HAL before
+      // grabbing a still (slider/pinch requests are coalesced).
+      if (this.zoomMode === 'hw' && this.activeCam === 'main') await this._flushHwZoom();
       const vw = video.videoWidth, vh = video.videoHeight;
       const digital = this.activeCam === 'main' && this.zoomMode === 'digital' && this.zoom > 1.02;
       const fresh = this.quad && this.quad.length === 4 && (performance.now() - (this.quadAt || 0) < 2500);
@@ -895,9 +1049,14 @@ export class CameraScanner {
       let bmp = null, baseW = vw, baseH = vh;
       if (stillBlob && typeof window.createImageBitmap === 'function') {
         try {
-          const b = await window.createImageBitmap(stillBlob);
+          const b = await window.createImageBitmap(stillBlob, { imageOrientation: 'from-image' });
           if (b && b.width > 0 && b.height > 0) { bmp = b; baseW = b.width; baseH = b.height; }
-        } catch { bmp = null; }
+        } catch {
+          try {
+            const b = await window.createImageBitmap(stillBlob);
+            if (b && b.width > 0 && b.height > 0) { bmp = b; baseW = b.width; baseH = b.height; }
+          } catch { bmp = null; }
+        }
       }
 
       // Preview-video pixel → captured-image pixel. The still usually covers the
@@ -930,26 +1089,34 @@ export class CameraScanner {
         if (navigator.vibrate) { try { navigator.vibrate(15); } catch { /* ignore */ } }
         await this.handlers.onCapture(blob, hint);
       } else {
-        // 2. Digital zoom: centre-crop 1/zoom of the full-resolution base image.
-        const cw = Math.max(16, Math.round(baseW / this.zoom));
-        const ch = Math.max(16, Math.round(baseH / this.zoom));
-        const cx = Math.round((baseW - cw) / 2), cy = Math.round((baseH - ch) / 2);
+        // 2. Digital zoom: crop exactly the centre region of the *preview* FOV
+        // mapped into still coordinates. Cropping the centre of the whole photo
+        // would misalign with the live yellow box when photo/preview aspects
+        // differ (e.g. 4:3 still vs 16:9 stream with vertical centre offsets).
+        const z = this.zoom;
+        const vCx = (vw - vw / z) / 2, vCy = (vh - vh / z) / 2;
+        const vCw = vw / z, vCh = vh / z;
+        const sx = offX + vCx * kBase;
+        const sy = offY + vCy * kBase;
+        const sw = vCw * kBase;
+        const sh = vCh * kBase;
+        const cw = Math.max(16, Math.round(sw));
+        const ch = Math.max(16, Math.round(sh));
         const out = document.createElement('canvas');
         out.width = cw; out.height = ch;
         const octx = out.getContext('2d');
         octx.imageSmoothingEnabled = true;
         octx.imageSmoothingQuality = 'high';
-        if (bmp) {
-          octx.drawImage(bmp, cx, cy, cw, ch, 0, 0, cw, ch);
-        } else {
-          const sx = vw / baseW, sy = vh / baseH;
-          octx.drawImage(video, cx * sx, cy * sy, cw * sx, ch * sy, 0, 0, cw, ch);
-        }
+        octx.drawImage(bmp || video, sx, sy, sw, sh, 0, 0, cw, ch);
         const blob = await new Promise((r) => out.toBlob(r, 'image/jpeg', 0.95));
         out.width = 0; out.height = 0;
         let hint = null;
         if (quadVid) {
-          const quad = quadVid.map((p) => { const q = mapBase(p); return { x: q.x - cx, y: q.y - cy }; });
+          const kx = cw / sw, ky = ch / sh;
+          const quad = quadVid.map((p) => {
+            const q = mapBase(p);
+            return { x: (q.x - sx) * kx, y: (q.y - sy) * ky };
+          });
           hint = { quad, videoW: cw, videoH: ch, live: true, confidence: this.quadConfidence || 0 };
         }
         if (bmp && bmp.close) bmp.close();

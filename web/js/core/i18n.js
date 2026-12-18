@@ -59,6 +59,7 @@ const STRINGS = {
   camFilterAuto: ['增强', 'Enhance'],
   camFilterBw: ['黑白', 'B&W'],
   camZoom: ['变焦', 'Zoom'],
+  camZoomSlider: ['无级变焦滑杆', 'Continuous zoom slider'],
   updateReady: ['新版本已就绪，点击刷新', 'New version ready — tap to refresh'],
 
   // Editor

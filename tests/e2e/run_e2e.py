@@ -157,7 +157,7 @@ def main():
         page.goto(base, wait_until="load")
         page.wait_for_selector(".view-home h1", timeout=15000)
         check(page.inner_text("h1").strip() == "Document Scanner", "home renders in English")
-        check(page.evaluate("() => window.__ds.version") == "1.3.0", "app version is 1.3.0")
+        check(page.evaluate("() => window.__ds.version") == "1.4.0", "app version is 1.4.0")
         page.wait_for_timeout(500)
 
         print("2. Import two photos → editor")
@@ -385,6 +385,26 @@ def main():
             page.wait_for_timeout(300)
             z2 = page.evaluate("""() => { const s = window.__ds.state.camera; return { zoom: s.zoom, tf: document.querySelector('.cam-video').style.transform }; }""")
             check(abs(z2["zoom"] - 1) < 0.01 and z2["tf"] == "", "tapping 1× resets the zoom and preview transform")
+            # continuous slider: arbitrary non-stop value is accepted
+            has_slider = page.locator(".cam-zoom-range").count() == 1
+            check(has_slider, "continuous zoom slider is rendered")
+            if has_slider:
+                page.evaluate("""() => { const r = document.querySelector('.cam-zoom-range');
+                    r.value = '2.7';
+                    r.dispatchEvent(new Event('input', { bubbles: true }));
+                    r.dispatchEvent(new Event('change', { bubbles: true })); }""")
+                page.wait_for_timeout(300)
+                zs = page.evaluate("""() => { const s = window.__ds.state.camera;
+                    const val = document.querySelector('.cam-zoom-val');
+                    return { zoom: s.zoom,
+                             on: document.querySelector('.cam-zoom-btn.on') ? document.querySelector('.cam-zoom-btn.on').dataset.zoom : null,
+                             label: val && !val.hidden ? val.textContent : null,
+                             slider: document.querySelector('.cam-zoom-range').value }; }""")
+                print("  zoom slider:", zs)
+                check(abs(zs["zoom"] - 2.7) < 0.02 and zs["on"] is None and zs["label"] == "2.7×",
+                      "slider sets a stepless 2.7× zoom with a value label")
+                page.click('.cam-zoom-btn[data-zoom="1"]')
+                page.wait_for_timeout(250)
             # auto-crop switch pauses detection entirely
             page.click(".cam-autocrop")
             page.wait_for_timeout(450)

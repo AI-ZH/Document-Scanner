@@ -50,3 +50,22 @@ export function buildZoomStops(zr, hasWide = false) {
     hwZoom: null,
   };
 }
+
+/**
+ * Continuous slider range. A separately discovered ultra-wide lens is a
+ * discrete 0.5× chip, but the slider still starts at 0.5 so dragging across
+ * the threshold can switch lenses; otherwise the slider starts at 1× unless
+ * the HAL itself reports a sub-1× minimum.
+ * @param {{mode:string,hwZoom?:{min:number}|null,zoomMax:number}|null} plan
+ * @param {boolean} hasWide separate ultra-wide lens available
+ * @returns {{min:number,max:number}}
+ */
+export function sliderRange(plan, hasWide = false) {
+  let min = 1;
+  if (hasWide) {
+    min = 0.5; // discrete ultra-wide lens position, threshold handled by the UI
+  } else if (plan && plan.mode === 'hw' && plan.hwZoom && plan.hwZoom.min < 0.95) {
+    min = Math.round(plan.hwZoom.min * 100) / 100;
+  }
+  return { min, max: (plan && plan.zoomMax) || MAX_ZOOM };
+}

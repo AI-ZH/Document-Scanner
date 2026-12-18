@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { buildZoomStops, DIGITAL_STOPS } from '../web/js/core/zoom.js';
+import { buildZoomStops, sliderRange, DIGITAL_STOPS } from '../web/js/core/zoom.js';
 
 test('hardware zoom range that already includes 0.5× exposes a 0.5× stop', () => {
   const p = buildZoomStops({ min: 0.5, max: 10, step: 0.1 }, false);
@@ -24,4 +24,13 @@ test('a discovered ultra-wide lens adds a 0.5× stop in both modes', () => {
   assert.deepEqual(buildZoomStops({ min: 1, max: 8 }, true).stops, [0.5, 1, 2, 3, 5]);
   assert.deepEqual(buildZoomStops(null, true).stops, [0.5, 1, 2, 3, 5]);
   assert.deepEqual(buildZoomStops(null, false).stops, DIGITAL_STOPS);
+});
+
+test('continuous slider range follows the lens configuration', () => {
+  assert.deepEqual(sliderRange(buildZoomStops(null, false), false), { min: 1, max: 5 });
+  assert.deepEqual(sliderRange(buildZoomStops({ min: 1, max: 8 }, false), false), { min: 1, max: 5 });
+  // separate ultra-wide lens: slider starts at the discrete 0.5× position
+  assert.deepEqual(sliderRange(buildZoomStops({ min: 1, max: 8 }, true), true), { min: 0.5, max: 5 });
+  // native sub-1× HAL zoom: slider starts at the reported minimum
+  assert.deepEqual(sliderRange(buildZoomStops({ min: 0.6, max: 6 }, false), false), { min: 0.6, max: 5 });
 });
