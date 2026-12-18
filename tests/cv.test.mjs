@@ -118,7 +118,7 @@ test('rotateArbitrary + trimUniformBorders recovers dimensions and angle', () =>
 test('detectQuad finds the page corners within a few pixels', () => {
   const { raster, quad } = makeDocPhoto();
   const det = detectQuad(raster);
-  assert.equal(det.source, 'quad');
+  assert.ok(det.source === 'quad' || det.source === 'bright', `source ${det.source}`);
   assert.ok(det.confidence > 0.4, `confidence ${det.confidence}`);
   for (let i = 0; i < 4; i++) {
     const dx = det.quad[i].x - quad[i].x, dy = det.quad[i].y - quad[i].y;
@@ -136,6 +136,125 @@ test('detectQuad ignores an inner table on a full-frame page', () => {
   const det = detectQuad(r);
   assert.equal(det.source, 'full');
   assert.equal(det.quad[2].x, 600);
+});
+
+/** Deterministic pseudo-random generator for repeatable textures. */
+function lcg(seed) { let s = seed >>> 0; return () => { s = (Math.imul(s, 1664525) + 1013904223) >>> 0; return s / 4294967296; }; }
+
+/**
+ * Synthetic "hard scene": warm wood-grain desk, a pale strip on the right
+ * touching the frame (bright-mask leak) and a near-white page that runs off
+ * the left edge of the viewfinder.
+ */
+function makeHardScene(w = 600, h = 800) {
+  const r = createRaster(w, h);
+  const rnd = lcg(424242);
+  const grainPhase = Array.from({ length: w }, () => rnd() * 6.28);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const streak = 0.5 + 0.5 * Math.sin(x * 0.11 + grainPhase[x] + Math.sin(y * 0.013 + x * 0.02) * 1.8);
+      const fine = 0.5 + 0.5 * Math.sin(x * 0.45 + y * 0.06 + grainPhase[x] * 2);
+      let v = 96 + 62 * streak + 16 * fine + 34 * (x / w) + 12 * (y / h);
+      v = Math.max(30, Math.min(200, v + (rnd() - 0.5) * 8));
+      const p = (y * w + x) * 4;
+      r.data[p] = Math.min(255, v * 1.18);
+      r.data[p + 1] = v * 0.9;
+      r.data[p + 2] = v * 0.62;
+      r.data[p + 3] = 255;
+    }
+  }
+  for (let y = 260; y < 640; y++) {
+    for (let x = w - 26; x < w; x++) {
+      const p = (y * w + x) * 4;
+      const n = (rnd() - 0.5) * 10;
+      r.data[p] = 196 + n; r.data[p + 1] = 192 + n; r.data[p + 2] = 180 + n; r.data[p + 3] = 255;
+    }
+  }
+  const quad = [
+    { x: 78, y: 138 }, { x: 468, y: 118 }, { x: 540, y: 704 }, { x: -24, y: 690 },
+  ];
+  const inside = (x, y) => {
+    let sign = 0;
+    for (let i = 0; i < 4; i++) {
+      const a = quad[i], b = quad[(i + 1) % 4];
+      const c = (b.x - a.x) * (y - a.y) - (b.y - a.y) * (x - a.x);
+      if (Math.abs(c) < 1e-9) continue;
+      const s = Math.sign(c);
+      if (sign === 0) sign = s; else if (s !== sign) return false;
+    }
+    return true;
+  };
+  for (let y = 80; y < 740; y++) {
+    for (let x = 0; x < w; x++) {
+      if (!inside(x + 0.5, y + 0.5)) continue;
+      const t = (y - 120) / 580;
+      const base = 246 - 22 * t + 8 * (0.5 - x / w);
+      const p = (y * w + x) * 4;
+      r.data[p] = Math.min(255, base - 2);
+      r.data[p + 1] = Math.min(255, base + 1);
+      r.data[p + 2] = Math.min(255, base + 3);
+      r.data[p + 3] = 255;
+    }
+  }
+  for (let row = 0; row < 9; row++) {
+    const y = 230 + row * 46;
+    const x0 = 130 - row * 6, len = 290 - row * 8;
+    for (let x = x0; x < x0 + len; x++) {
+      for (let dy = 0; dy < 2; dy++) {
+        if (!inside(x, y + dy)) continue;
+        const p = ((y + dy) * w + x) * 4;
+        r.data[p] = 70; r.data[p + 1] = 70; r.data[p + 2] = 78;
+      }
+    }
+    for (let cx = x0 + 40; cx < x0 + len; cx += 64) {
+      for (let yy = y; yy < y + 40; yy++) {
+        if (!inside(cx, yy)) continue;
+        const p = (yy * w + cx) * 4;
+        r.data[p] = 84; r.data[p + 1] = 84; r.data[p + 2] = 92;
+      }
+    }
+  }
+  for (let k = 0; k < 4; k++) {
+    let sx = 150 + k * 26, sy = 600 - k * 18;
+    for (let i = 0; i < 70; i++) {
+      sx += 1; sy += Math.sin(i * 0.35 + k) * 1.6;
+      for (let dy = 0; dy < 2; dy++) {
+        const xx = Math.round(sx), yy = Math.round(sy + dy);
+        if (!inside(xx, yy)) continue;
+        const p = (yy * w + xx) * 4;
+        r.data[p] = 42; r.data[p + 1] = 46; r.data[p + 2] = 62;
+      }
+    }
+  }
+  return { raster: r, quad };
+}
+
+test('detectQuad handles wood grain, pale-strip leak and a page running off-frame', () => {
+  const { raster, quad } = makeHardScene();
+  const det = detectQuad(raster);
+  assert.ok(det.source === 'bright' || det.source === 'quad', `source ${det.source}`);
+  assert.ok(det.confidence > 0.5, `confidence ${det.confidence}`);
+  const truth = quad.map((p) => ({ x: Math.max(0, p.x), y: Math.max(0, p.y) }));
+  for (let i = 0; i < 4; i++) {
+    const dx = det.quad[i].x - truth[i].x, dy = det.quad[i].y - truth[i].y;
+    assert.ok(Math.hypot(dx, dy) < 10, `corner ${i} off by ${Math.hypot(dx, dy).toFixed(1)}px`);
+  }
+  // tiny scale must still work (live camera runs at ~320 px long side)
+  const small = createRaster(240, 320);
+  for (let y = 0; y < 320; y++) for (let x = 0; x < 240; x++) {
+    const sx = Math.min(raster.width - 1, Math.floor((x * raster.width) / 240));
+    const sy = Math.min(raster.height - 1, Math.floor((y * raster.height) / 320));
+    const sp = (sy * raster.width + sx) * 4, dp = (y * 240 + x) * 4;
+    for (let c = 0; c < 4; c++) small.data[dp + c] = raster.data[sp + c];
+  }
+  const det2 = detectQuad(small, { maxSide: 320 });
+  assert.ok(det2.source !== 'full' && det2.confidence > 0.4, `small frame: ${det2.source} ${det2.confidence.toFixed(2)}`);
+  // corners scale by 240/600 = 0.4
+  for (let i = 0; i < 4; i++) {
+    const ex = truth[i].x * 0.4, ey = truth[i].y * 0.4;
+    assert.ok(Math.hypot(det2.quad[i].x - ex, det2.quad[i].y - ey) < 7,
+      `small corner ${i} off by ${Math.hypot(det2.quad[i].x - ex, det2.quad[i].y - ey).toFixed(1)}px`);
+  }
 });
 
 test('estimateSkew recovers a synthetic skew angle', () => {

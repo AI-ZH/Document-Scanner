@@ -21,8 +21,10 @@ Capture pages with the camera (or import photos), let the app find the paper edg
 ## Features
 
 ### 📷 Scan
-- **Live camera scanner (rebuilt in v1.1)** — a native-style *document mode*: full-screen preview with a rule-of-thirds grid and a quad that hugs the paper edges (yellow while tracking → green once steady), quick presets **Original / Enhance / B&W**, zoom stops when the phone exposes zoom, torch toggle, and an optional **auto-capture** that fires once the page has been held still for a moment.
-- **Cool on the phone** — detection runs on a 320 px frame about 4 times per second, the overlay is a plain stroke repainted only when the quad moves, and turning **Auto crop** off stops the detection loop completely (zero CV work). Captured stills are analysed once without a second decode.
+- **Live camera scanner** — a native-style *document mode*: full-screen preview with a rule-of-thirds grid and a quad that hugs the paper edges (yellow while tracking → green once steady), quick presets **Original / Enhance / B&W**, torch toggle, and an optional **auto-capture** that fires once the page has been held still for a moment.
+- **Zoom that always works (v1.2)** — a zoom row (**1× / 2× / 3× / 5×**) sits above the shutter, plus two-finger pinch on the preview. When the phone exposes hardware zoom (e.g. 0.5×–10× on many Android/iOS cameras) it is driven natively; otherwise a digital zoom takes over: the preview is scaled, the live edge overlay follows it, and captures are cropped from the full-resolution still around the centre so the saved page is a true zoomed-in crop rather than an upscaled frame.
+- **Reliable edge detection (v1.2)** — pages are found on cluttered desks, wood grain and dark cables, even when the sheet runs past one edge of the frame. See *How it works* below.
+- **Cool on the phone** — detection runs on a 288 px frame about 3–4 times per second, the overlay is a plain stroke repainted only when the quad moves, and turning **Auto crop** off stops the detection loop completely (zero CV work). Captured stills are analysed once without a second decode.
 - **Auto crop switch** — turn edge-based cropping off to shoot the full frame; the choice is remembered and per-page (also toggleable in the editor).
 - **Batch capture** — shoot page after page without leaving the camera; tap **Done (n)** to merge them into one document.
 - **Camera → images** — every capture is also kept as a normal image page, so you can export scans as JPG/PNG (single file or ZIP) instead of PDF.
@@ -30,7 +32,7 @@ Capture pages with the camera (or import photos), let the app find the paper edg
 - **Graceful fallback** — if camera access is denied the app offers the system camera (`capture`) or gallery picker instead.
 
 ### 🖼️ Document processing
-- **Automatic edge detection & perspective correction** (pure JavaScript CV, two strategies: gradient edges → components → convex hull → 4-corner polygon → sub-pixel refinement, plus a bright-paper region fallback for low-contrast / blurry shots; inner tables, shadows and full-frame pages are rejected).
+- **Automatic edge detection & perspective correction** (pure JavaScript CV: a bright low-chroma paper mask → region components → outer-boundary tracing → RANSAC fit of the four page edges → corner intersections → edge-support and inside/outside contrast verification; pages touching or running off the frame are allowed, while inner tables, shadows and plain frames are rejected; a gradient-edge fallback handles non-paper backgrounds).
 - **Text-adaptive crop (switchable)** — after warping, the blank paper margins around the text block are trimmed automatically (local-mean ink detection + row/column projection, long shadow/border lines ignored, conservative padding). Toggle **Text crop** on/off per page; archival filters keep their fixed A4 canvas.
 - **Manual corner fine-tuning** — drag the four corners with a magnifier loupe for pixel-level precision, or tap *Auto detect / Reset*.
 - **Auto-straighten (deskew)** — projection-profile deskew with 0.1° refinement; toggle it on/off per page.
@@ -55,7 +57,7 @@ Capture pages with the camera (or import photos), let the app find the paper edg
 
 ### 🎨 Experience
 - Mobile-first UI with large touch targets, safe-area insets, bottom sheets, light **and** dark theme, and full **English / 简体中文** localisation.
-- **PWA**: installable to the home screen on Android/iOS/desktop, works completely offline via a content-hashed service-worker precache.
+- **PWA**: installable to the home screen on Android/iOS/desktop, works completely offline via a content-hashed service-worker precache. **Auto-updates**: the app checks for a new service worker on load, on returning to the foreground and when the network comes back; a new version either reloads silently on the home screen or shows a one-tap *"New version ready — tap to refresh"* banner.
 - **Android app**: the same web app bundled in a tiny WebView shell — **no INTERNET permission is requested**, so the "nothing leaves your phone" promise is enforced by the OS.
 - Documents, page originals, processed pages and OCR caches are stored in **IndexedDB** on-device; nothing is synced anywhere.
 
@@ -67,10 +69,10 @@ Capture pages with the camera (or import photos), let the app find the paper edg
 camera frame / imported photo
         │
         ▼
- detectQuad ── strategy 1: Sobel edges → Otsu → dilate → components → convex hull → 4 corners
-        │                 → sub-pixel edge-line refinement → support / contrast checks
-        │      strategy 2: bright low-chroma paper mask → Otsu → open → largest region →
-        │                 quad simplification   (used when no clean edge quad exists)
+ detectQuad ── strategy 1: bright low-chroma paper mask → Otsu → open → outer boundary →
+        │                 RANSAC four-edge fit → corners → edge-step + contrast checks
+        │      strategy 2: Sobel edges → Otsu → dilate → components → convex hull → 4 corners →
+        │                 sub-pixel refinement   (fallback when strategy 1 is not confident)
         ▼
  warpPerspective (inverse homography, sub-pixel bilinear sampling)
         │
@@ -134,12 +136,12 @@ Gradle copies `web/` into `android/app/src/main/assets/www` automatically before
 ## Testing
 
 ```bash
-npm test                           # 20 Node unit tests: CV pipeline (detect, warp, deskew, filters, archival, content crop), PDF writer, ZIP
+npm test                           # 21 Node unit tests: CV pipeline (detect, hard scenes, warp, deskew, filters, archival, content crop), PDF writer, ZIP
 npm run e2e                        # Playwright E2E in headless Chromium (see below)
 ```
 - **Unit tests** (`tests/cv.test.mjs`, `tests/pdf.test.mjs`) run the real pipeline on synthetic fixtures (`tests/fixtures/`, generated by `tools/make_samples.py`) and check corner accuracy, skew correction, archival output size, and PDF structure/ZIP CRCs.
 - **PDF verification** — `tools/verify_pdf.py` opens exported PDFs with two independent parsers (PyMuPDF + pypdf) and asserts page count, image layer and that Chinese + English search terms are found with coordinates.
-- **E2E** (`tests/e2e/run_e2e.py`) drives the real app in a 390×844 mobile viewport: imports photos → verifies auto-detection against ground truth and default text-adaptive crop → toggles **Text crop** and **Auto crop** off/on → switches to Archival and checks 3508 px / 300 DPI → drags a corner with the loupe and applies → exports an OCR double-layer PDF (Chinese + English terms searched with PyMuPDF) → exports a ZIP of images → switches UI to Chinese → opens settings → scans through a fake camera video device (live quad, filter presets, Auto crop off stopping the timer, auto-capture chip, shutter, Done, multi-page doc). Screenshots in `docs/screenshots/` are produced by this run.
+- **E2E** (`tests/e2e/run_e2e.py`) drives the real app in a 390×844 mobile viewport: imports photos → verifies auto-detection against ground truth and default text-adaptive crop → toggles **Text crop** and **Auto crop** off/on → switches to Archival and checks 3508 px / 300 DPI → drags a corner with the loupe and applies → exports an OCR double-layer PDF (Chinese + English terms searched with PyMuPDF) → exports a ZIP of images → switches UI to Chinese → opens settings → scans through a fake camera video device (live quad, filter presets, zoom stops scaling the preview and cropping captures, Auto crop off stopping the timer, auto-capture chip, shutter, Done, multi-page doc). Screenshots in `docs/screenshots/` are produced by this run.
 
 ---
 

@@ -258,6 +258,8 @@ h1, h2, h3, h4, p { margin: 0; }
 .cam-video {
   position: absolute; inset: 0; width: 100%; height: 100%;
   object-fit: cover; background: #05070d;
+  transform-origin: center center; will-change: transform;
+  transition: transform 0.16s cubic-bezier(0.2, 0.8, 0.2, 1);
 }
 .cam-overlay { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; z-index: 2; }
 
@@ -334,6 +336,10 @@ h1, h2, h3, h4, p { margin: 0; }
   font-size: 12.5px; font-weight: 700; cursor: pointer;
 }
 .cam-zoom-btn.on { background: #ffd60a; color: #1c1700; }
+.cam-zoom-val {
+  display: inline-flex; align-items: center; padding: 0 12px; min-width: 44px;
+  justify-content: center; font-size: 12.5px; font-weight: 700; color: #ffd60a;
+}
 .cam-toggles { display: flex; gap: 8px; justify-content: center; flex-wrap: wrap; }
 .chip {
   display: inline-flex; align-items: center; gap: 6px;
@@ -740,3 +746,12 @@ h1, h2, h3, h4, p { margin: 0; }
 .boot-card strong { font-size: 18px; }
 .boot-card p { margin: 0; font-size: 14px; line-height: 1.55; color: var(--text-2, #64748B); }
 .boot-card .btn { margin-top: 8px; }
+
+/* "new version ready" banner (PWA update) */
+.update-banner {
+  position: fixed; left: 50%; bottom: calc(var(--safe-bottom) + 18px); transform: translateX(-50%);
+  z-index: 80; border: none; cursor: pointer; padding: 11px 18px; border-radius: 999px;
+  background: linear-gradient(135deg, var(--brand), var(--brand-2)); color: #fff;
+  font-size: 13.5px; font-weight: 700; white-space: nowrap;
+  box-shadow: 0 10px 28px rgba(37, 99, 235, 0.4);
+}

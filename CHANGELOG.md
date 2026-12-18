@@ -2,6 +2,23 @@
 
 All notable changes to **Document Scanner** are documented here.
 
+## v1.2.0 — 2026-12-18
+
+Edge detection that actually hugs the page, camera zoom on every phone, and PWA self-updates.
+
+### Added
+- **Zoom row in the scanner (1× / 2× / 3× / 5×) on every device** — uses native hardware zoom (`applyConstraints`) when the camera exposes it (stops snapped to 1–5× within range), otherwise falls back to digital zoom: the preview is scaled, the live edge overlay and detection hint are mapped into the zoomed viewport, two-finger pinch sets any 0.1× step, and captures are centre-cropped from the full-resolution still (`ImageCapture.takePhoto` when available) so a 2× capture is a true 640 px crop of a 1280 px photo, not an upscaled frame.
+- **PWA update flow** — the app now calls `registration.update()` on load, when returning to the foreground and when the device comes back online. When a new service worker takes control, the home screen reloads silently; mid-task it shows a *"New version ready — tap to refresh"* banner instead of leaving users stuck on a cached old build.
+
+### Changed
+- **Edge detector v3 (rewritten first strategy)** — bright low-chroma paper mask (`gray − 1.4·chroma` to reject warm wood grain) → Otsu → morphological opening → connected components → **outer-boundary tracing** (excludes inner table lines/text holes) → **RANSAC four-edge line fit** with deterministic sampling and PCA refinement → corner intersections → verification by edge-step support along all four sides and inside/outside contrast. Corners may now sit outside the frame (up to 30%) so pages running off-screen or lying against a frame edge are still cropped tight. The gradient strategy runs only as a fallback when the bright strategy is not confident, which keeps the per-frame cost low.
+- Detection frame 288 px at ~3 Hz (~4.5 Hz with auto-capture) — fewer pixels per frame than v1.1 while keeping tracking responsive.
+- `versionName 1.2.0` (`versionCode 3`), service-worker cache refreshed.
+
+### Tests
+- New unit tests: synthetic hard scene (wood-grain desk, pale strip leak at the frame edge, page running off the bottom-left corner) detected with corners within a few pixels at both full and 240×320 sizes; 21/21 passing.
+- E2E extended: app version check, zoom control visible with 1×/2×/3×/5× stops, digital zoom scales the preview, live quad stays tracked at 2×, capture at 2× produces a half-size centre crop, and the resulting page still carries detected corners and the selected filter.
+
 ## v1.1.0 — 2026-12-18
 
 Camera & cropping overhaul — cooler on the phone, and it actually hugs the page.

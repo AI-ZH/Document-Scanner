@@ -157,6 +157,7 @@ def main():
         page.goto(base, wait_until="load")
         page.wait_for_selector(".view-home h1", timeout=15000)
         check(page.inner_text("h1").strip() == "Document Scanner", "home renders in English")
+        check(page.evaluate("() => window.__ds.version") == "1.2.0", "app version is 1.2.0")
         page.wait_for_timeout(500)
 
         print("2. Import two photos → editor")
@@ -353,7 +354,6 @@ def main():
             status = page.evaluate("() => document.querySelector('.cam-status-text').textContent")
             print("  camera status:", status)
             page.wait_for_timeout(500)
-            shot(page, "scanner.png")
             ok_stream = page.evaluate("() => { const v = document.querySelector('.cam-video'); return v && v.videoWidth > 0; }")
             check(ok_stream, "camera stream is live")
             check(page.locator(".cam-filters .cam-filter").count() == 3, "camera has 3 quick filter presets")
@@ -361,7 +361,30 @@ def main():
             live = page.evaluate("() => { const s = window.__ds.state.camera; return {quad: !!s.quad, autoCrop: s.autoCrop, conf: !!s.quad}; }")
             check(live["quad"] is True, "live quad tracked on the fake document stream (status: %s)" % status)
             check(status != "Looking for document edges…", "status shows the document is tracked")
-            check(page.locator(".cam-zoom").is_hidden(), "zoom row hidden when the camera has no zoom capability")
+            zui = page.evaluate("""() => { const s = window.__ds.state.camera; return {
+                mode: s.zoomMode, stops: s.zoomStops, hidden: document.querySelector('.cam-zoom').hidden,
+                buttons: document.querySelectorAll('.cam-zoom-btn').length, zoom: s.zoom }; }""")
+            print("  zoom ui:", zui)
+            check(zui["hidden"] is False and zui["buttons"] >= 3, "zoom control is always available in the scanner")
+            if zui["mode"] == "digital":
+                check(zui["stops"] == [1, 2, 3, 5], "digital zoom offers 1×/2×/3×/5× stops")
+            # zoom in with a stop chip: preview scales (digital) and overlay stays
+            page.click('.cam-zoom-btn[data-zoom="2"]')
+            page.wait_for_timeout(350)
+            z1 = page.evaluate("""() => { const s = window.__ds.state.camera; const v = document.querySelector('.cam-video');
+                return { zoom: s.zoom, mode: s.zoomMode, tf: v.style.transform, dataZoom: document.querySelector('.view-camera').dataset.zoom,
+                         on: document.querySelector('.cam-zoom-btn.on') ? document.querySelector('.cam-zoom-btn.on').dataset.zoom : null,
+                         quad: !!s.quad }; }""")
+            print("  zoom 2×:", z1)
+            check(abs(z1["zoom"] - 2) < 0.01 and z1["dataZoom"] == "2" and z1["on"] == "2", "tapping 2× sets zoom to 2 and highlights the chip")
+            if z1["mode"] == "digital":
+                check("scale(2)" in z1["tf"], "digital zoom scales the live preview")
+                check(z1["quad"] is True, "live quad still tracked while zoomed")
+            shot(page, "scanner.png")
+            page.click('.cam-zoom-btn[data-zoom="1"]')
+            page.wait_for_timeout(300)
+            z2 = page.evaluate("""() => { const s = window.__ds.state.camera; return { zoom: s.zoom, tf: document.querySelector('.cam-video').style.transform }; }""")
+            check(abs(z2["zoom"] - 1) < 0.01 and z2["tf"] == "", "tapping 1× resets the zoom and preview transform")
             # auto-crop switch pauses detection entirely
             page.click(".cam-autocrop")
             page.wait_for_timeout(450)
@@ -377,13 +400,19 @@ def main():
             check("on" in page.inner_text(".cam-auto").lower() and page.evaluate("() => window.__ds.state.camera.autoCapture === true"), "auto-capture chip switches on")
             page.click(".cam-auto")
             check(page.evaluate("() => window.__ds.state.camera.autoCapture === false"), "auto-capture chip switches off")
-            # B&W preset becomes the page filter
+            # B&W preset becomes the page filter; capture at 2× digital zoom
             page.click('[data-cam-filter="bw"]')
             check(page.evaluate("() => window.__ds.state.settings.defaultFilter === 'bw'"), "camera filter preset updates the default filter")
+            page.click('.cam-zoom-btn[data-zoom="2"]')
+            page.wait_for_timeout(350)
             page.click(".cam-shutter")
             page.wait_for_function("() => window.__ds.state.scanDoc && window.__ds.state.scanDoc.pages.length >= 1", timeout=20000)
-            page.wait_for_timeout(500)
+            page.wait_for_timeout(600)
             check(page.inner_text(".cam-done-btn").startswith("Done (1)"), "shutter adds a page (Done (1))")
+            lc = page.evaluate("() => window.__ds.state.camera.lastCapture")
+            print("  last capture:", lc)
+            if lc and lc.get("mode") == "digital":
+                check(abs(lc["w"] - lc["h"] * 16 / 9) < 4 and lc["w"] < 1000, "digital-zoom capture crops the centre of the still (half size at 2×)")
             shot(page, "scanner-captured.png")
             page.click(".cam-done-btn")
             wait_editor_ready(120000)

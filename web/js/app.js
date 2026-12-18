@@ -18,7 +18,7 @@ import { exportPdf, exportImages } from './export/exporter.js';
 
 /* ------------------------------------------------------------------ state */
 
-const APP_VERSION = '1.1.0';
+const APP_VERSION = '1.2.0';
 const LS_SETTINGS = 'ds.settings';
 const STAGE_TEXT = {
   warp: 'stageWarp', trim: 'stageTrim', enhance: 'stageEnhance',
@@ -1157,6 +1157,17 @@ function isIOS() {
   return /iphone|ipad|ipod/i.test(navigator.userAgent || '');
 }
 
+function showUpdateBanner() {
+  if (document.getElementById('update-banner')) return;
+  const b = document.createElement('button');
+  b.id = 'update-banner';
+  b.className = 'update-banner';
+  b.type = 'button';
+  b.textContent = t('updateReady');
+  b.addEventListener('click', () => location.reload());
+  document.body.appendChild(b);
+}
+
 function setupPwa() {
   window.addEventListener('beforeinstallprompt', (e) => {
     e.preventDefault();
@@ -1170,8 +1181,26 @@ function setupPwa() {
   const secure = location.protocol === 'https:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1' || location.hostname === 'appassets.androidplatform.net';
   // The Android app serves bundled assets locally — no service worker needed there.
   if ('serviceWorker' in navigator && secure && !androidBridge()) {
+    const hadController = !!(navigator.serviceWorker && navigator.serviceWorker.controller);
+    let updateShown = false;
+    // A new service worker took over: refresh on the home screen (nothing to
+    // lose), otherwise show a one-tap banner so an in-progress scan is safe.
+    navigator.serviceWorker.addEventListener('controllerchange', () => {
+      if (!hadController || updateShown) return;
+      updateShown = true;
+      if (state.view === 'home' && !(state.scanDoc && state.scanDoc.pages && state.scanDoc.pages.length)) location.reload();
+      else showUpdateBanner();
+    });
     window.addEventListener('load', () => {
-      navigator.serviceWorker.register('./sw.js').catch((e) => console.warn('[sw]', e));
+      navigator.serviceWorker.register('./sw.js').then((reg) => {
+        const check = () => { try { reg.update(); } catch { /* ignore */ } };
+        check();
+        document.addEventListener('visibilitychange', () => { if (!document.hidden) check(); });
+      }).catch((e) => console.warn('[sw]', e));
+    });
+    window.addEventListener('online', () => {
+      navigator.serviceWorker.getRegistration && navigator.serviceWorker.getRegistration()
+        .then((reg) => { if (reg) { try { reg.update(); } catch { /* ignore */ } } }).catch(() => {});
     });
   }
 }

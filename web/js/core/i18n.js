@@ -58,6 +58,8 @@ const STRINGS = {
   camFilterOriginal: ['原图', 'Original'],
   camFilterAuto: ['增强', 'Enhance'],
   camFilterBw: ['黑白', 'B&W'],
+  camZoom: ['变焦', 'Zoom'],
+  updateReady: ['新版本已就绪，点击刷新', 'New version ready — tap to refresh'],
 
   // Editor
   editorTitleDefault: ['未命名扫描', 'Untitled scan'],

@@ -2,13 +2,22 @@
  * Live document scanner view — modelled after the native "document" camera
  * mode: full-screen preview, rule-of-thirds grid, a live quad that hugs the
  * paper edges (yellow while tracking, green once steady), quick filter
- * presets (Original / Auto / B&W), optional zoom stops, an "Auto crop" switch
- * and an "Auto capture" switch.
+ * presets (Original / Auto / B&W), zoom stops (1× / 2× / 3× / 5× plus pinch),
+ * an "Auto crop" switch and an "Auto capture" switch.
+ *
+ * Zoom
+ *  - Hardware zoom is used when the camera exposes `zoom` capabilities
+ *    (applyConstraints). Most browsers do not, so a digital zoom is the
+ *    always-available fallback: the preview is GPU-scaled with a CSS
+ *    transform (no extra frames, no per-frame canvas work) and a capture
+ *    crops the centre 1/zoom of the full-resolution still.
+ *  - The live quad stays in full-frame video coordinates; the overlay and the
+ *    capture hint are mapped through the same zoom transform, so the crop is
+ *    exactly what the user framed.
  *
  * Battery / heat notes
- *  - Edge detection runs on a 320 px frame only ~4 times per second (5 Hz when
- *    auto-capture is on) and is skipped completely while a capture is being
- *    processed.
+ *  - Edge detection runs on a 288 px frame ~3 times per second (~4.5 Hz with
+ *    auto-capture on) and is skipped completely while a capture is processed.
  *  - Switching "Auto crop" off stops the detection timer entirely — zero CPU
  *    for CV work, which is what makes long scanning sessions cool.
  *  - The overlay only repaints when the smoothed quad actually moved and is a
@@ -19,9 +28,11 @@ import { icon, FILTER_ICONS } from './icons.js';
 import { t } from '../core/i18n.js';
 import { escapeHtml } from '../core/util.js';
 
-const FRAME_SIDE = 320;            // long side of the frame used for detection
-const DETECT_MS = 260;             // ~4 Hz while tracking
-const DETECT_MS_AUTO = 190;        // ~5 Hz with auto-capture on
+const FRAME_SIDE = 288;            // long side of the frame used for detection
+const DETECT_MS = 320;             // ~3 Hz while tracking (keeps the phone cool)
+const DETECT_MS_AUTO = 210;        // ~4.7 Hz with auto-capture on
+const ZOOM_STOPS = [1, 2, 3, 5];
+const MAX_ZOOM = 5;
 const STABLE_FRAMES_NEEDED = 5;
 const STABLE_MAX_DEVIATION = 0.03; // relative to frame diagonal
 const SMOOTH_ALPHA = 0.55;
@@ -54,8 +65,12 @@ export class CameraScanner {
     this.torchOn = false;
     this.torchSupported = false;
     this.zoom = 1;
-    this.zoomStops = [];
-    this.zoomRange = null;
+    this.zoomStops = ZOOM_STOPS.slice();
+    this.zoomMax = MAX_ZOOM;
+    this.zoomMode = 'digital';   // 'hw' (applyConstraints) or 'digital'
+    this.hwZoom = null;          // {min,max,step} when hardware zoom exists
+    this.lastCapture = null;     // {w,h,zoom,mode} for tests / debugging
+    this._pinch = null;
     this.autoCrop = prefs.autoCrop !== false;
     this.autoCapture = !!prefs.autoCapture;
     this.filter = CAM_FILTERS.includes(prefs.filter) ? prefs.filter : 'auto';
@@ -68,6 +83,7 @@ export class CameraScanner {
     this.destroyed = false;
     this._render();
     this._bind();
+    this._applyZoomVisual();
   }
 
   _render() {
@@ -103,7 +119,7 @@ export class CameraScanner {
           </div>
         </div>
         <div class="cam-bottom">
-          <div class="cam-zoom" hidden></div>
+          <div class="cam-zoom" role="group" aria-label="${escapeHtml(t('camZoom'))}" hidden></div>
           <div class="cam-toggles">
             <button class="chip cam-autocrop ${this.autoCrop ? 'on' : ''}" aria-pressed="${this.autoCrop}">${icon('crop', 15)}<span>${escapeHtml(t('camAutoCrop'))}</span></button>
             <button class="chip cam-auto ${this.autoCapture ? 'on' : ''}" aria-pressed="${this.autoCapture}">${icon(this.autoCapture ? 'zap' : 'zapOff', 15)}<span>${escapeHtml(t(this.autoCapture ? 'camAutoOn' : 'camAutoOff'))}</span></button>
@@ -156,6 +172,28 @@ export class CameraScanner {
     });
     el.torch.addEventListener('click', () => this.toggleTorch());
     el.thumbBtn.addEventListener('click', () => { if (this.count > 0) this.handlers.onDone(); });
+    // two-finger pinch zoom on the preview
+    this._onTouchStart = (e) => {
+      if (e.touches.length === 2) {
+        const [a, b] = e.touches;
+        this._pinch = { d0: Math.max(1, Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY)), z0: this.zoom };
+      } else if (e.touches.length < 2) this._pinch = null;
+    };
+    this._onTouchMove = (e) => {
+      if (!this._pinch || e.touches.length !== 2) return;
+      const [a, b] = e.touches;
+      const d = Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY);
+      const z = Math.max(1, Math.min(this.zoomMax, this._pinch.z0 * (d / this._pinch.d0)));
+      if (Math.abs(z - this.zoom) > 0.05) {
+        if (e.cancelable) e.preventDefault();
+        this.setZoom(Math.round(z * 10) / 10);
+      }
+    };
+    this._onTouchEnd = (e) => { if (e.touches.length < 2) this._pinch = null; };
+    el.view.addEventListener('touchstart', this._onTouchStart, { passive: true });
+    el.view.addEventListener('touchmove', this._onTouchMove, { passive: false });
+    el.view.addEventListener('touchend', this._onTouchEnd, { passive: true });
+    el.view.addEventListener('touchcancel', this._onTouchEnd, { passive: true });
     const onPick = async (input) => {
       const files = Array.from(input.files || []);
       input.value = '';
@@ -216,22 +254,58 @@ export class CameraScanner {
 
   _renderZoom() {
     const el = this.el.zoom;
-    if (!this.zoomStops.length) { el.hidden = true; el.innerHTML = ''; return; }
+    if (!el) return;
+    if (!this.running) { el.hidden = true; el.innerHTML = ''; return; }
     el.hidden = false;
+    const onStop = this.zoomStops.find((v) => Math.abs(v - this.zoom) < 0.06);
     el.innerHTML = this.zoomStops.map((v) => {
-      const on = Math.abs(v - this.zoom) < 0.03;
-      return `<button class="cam-zoom-btn ${on ? 'on' : ''}" data-zoom="${v}" aria-pressed="${on}">${escapeHtml(String(+v.toFixed(1)))}x</button>`;
-    }).join('');
+      const on = onStop === v;
+      return `<button class="cam-zoom-btn ${on ? 'on' : ''}" data-zoom="${v}" aria-pressed="${on}">${escapeHtml(String(+v.toFixed(1)))}×</button>`;
+    }).join('') + (onStop ? '' : `<span class="cam-zoom-val">${escapeHtml(this.zoom.toFixed(1))}×</span>`);
+    el.setAttribute('aria-label', t('camZoom'));
+  }
+
+  /** Apply the current zoom to the preview (digital mode scales the video). */
+  _applyZoomVisual() {
+    const video = this.el.video;
+    if (video) {
+      const digital = this.zoomMode === 'digital';
+      video.style.transform = digital && this.zoom > 1.01 ? `scale(${this.zoom})` : '';
+    }
+    const view = this.el.view;
+    if (view) {
+      view.dataset.zoom = String(Math.round(this.zoom * 100) / 100);
+      view.dataset.zoomMode = this.zoomMode;
+    }
+    this.lastDrawKey = '';
+    if (this.quad && this.running) this._drawOverlay();
+  }
+
+  _degradeToDigital() {
+    // Hardware zoom refused the constraint — fall back to the digital path.
+    this.zoomMode = 'digital';
+    this.hwZoom = null;
+    this.zoomMax = MAX_ZOOM;
+    this.zoomStops = ZOOM_STOPS.slice();
   }
 
   async setZoom(v) {
-    if (!this.track || !this.zoomRange || !Number.isFinite(v)) return;
-    const z = Math.max(this.zoomRange.min, Math.min(this.zoomRange.max, v));
-    try {
-      await this.track.applyConstraints({ advanced: [{ zoom: z }] });
+    if (!this.running || !this.track || !Number.isFinite(v)) return;
+    const z = Math.max(1, Math.min(this.zoomMax, v));
+    if (this.zoomMode === 'hw' && this.hwZoom) {
+      const hz = Math.max(this.hwZoom.min, Math.min(this.hwZoom.max, z));
+      try {
+        await this.track.applyConstraints({ advanced: [{ zoom: hz }] });
+        this.zoom = z;
+      } catch (e) {
+        this._degradeToDigital();
+        this.zoom = z;
+      }
+    } else {
       this.zoom = z;
-      this._renderZoom();
-    } catch { /* ignore unsupported */ }
+    }
+    this._applyZoomVisual();
+    this._renderZoom();
   }
 
   /* ---------------------------------------------------------- lifecycle */
@@ -279,6 +353,7 @@ export class CameraScanner {
     video.style.display = '';
     this.el.overlay.style.display = '';
     this._resizeOverlay();
+    this._renderZoom();
     this._afterStart();
   }
 
@@ -298,26 +373,29 @@ export class CameraScanner {
     try { caps = this.track && this.track.getCapabilities ? this.track.getCapabilities() : {}; } catch { caps = {}; }
     this.torchSupported = !!(caps && caps.torch);
     this.el.torch.hidden = !this.torchSupported;
-    this.zoom = 1;
     const zr = caps && caps.zoom;
-    if (zr && typeof zr.min === 'number' && typeof zr.max === 'number' && zr.max > zr.min * 1.05) {
-      this.zoomRange = { min: zr.min, max: zr.max, step: zr.step || 0.1 };
-      const cands = [0.5, 1, 1.5, 2, 3, 5];
-      let stops = cands.filter((v) => v >= zr.min - 0.01 && v <= zr.max + 0.01);
-      if (stops.length < 2) {
-        stops = Array.from(new Set([zr.min, Math.min(zr.max, 1), zr.max])).sort((a, b) => a - b)
-          .filter((v, i, a) => i === 0 || v - a[i - 1] > 0.01);
-      }
-      this.zoomStops = stops.length >= 2 ? stops : [];
+    if (zr && typeof zr.min === 'number' && typeof zr.max === 'number' && zr.max >= 1.15) {
+      this.zoomMode = 'hw';
+      this.hwZoom = { min: zr.min, max: zr.max, step: zr.step || 0.1 };
+      this.zoomMax = Math.min(MAX_ZOOM, zr.max);
+      let stops = ZOOM_STOPS.filter((v) => v >= zr.min - 0.01 && v <= zr.max + 0.01);
+      if (stops.length < 2) stops = [1, Number(this.zoomMax.toFixed(1))];
+      this.zoomStops = Array.from(new Set(stops)).sort((a, b) => a - b);
     } else {
-      this.zoomRange = null;
-      this.zoomStops = [];
+      // No hardware zoom (most mobile browsers): digital zoom is always available.
+      this.zoomMode = 'digital';
+      this.hwZoom = null;
+      this.zoomMax = MAX_ZOOM;
+      this.zoomStops = ZOOM_STOPS.slice();
     }
+    this.zoom = 1;
+    this._applyZoomVisual();
     this._renderZoom();
   }
 
   _showFallback() {
     this.running = false;
+    this._renderZoom();
     this.el.fallback.hidden = false;
     this.el.video.style.display = 'none';
     this.el.overlay.style.display = 'none';
@@ -343,6 +421,12 @@ export class CameraScanner {
     this.stop();
     window.removeEventListener('resize', this._onResize);
     document.removeEventListener('visibilitychange', this._onVis);
+    if (this.el && this.el.view) {
+      this.el.view.removeEventListener('touchstart', this._onTouchStart);
+      this.el.view.removeEventListener('touchmove', this._onTouchMove);
+      this.el.view.removeEventListener('touchend', this._onTouchEnd);
+      this.el.view.removeEventListener('touchcancel', this._onTouchEnd);
+    }
     this.host.innerHTML = '';
   }
 
@@ -355,6 +439,9 @@ export class CameraScanner {
     try { if (this.el.video) this.el.video.srcObject = null; } catch { /* ignore */ }
     this.torchOn = false;
     this.el.torch?.classList.remove('on');
+    this.zoom = 1;
+    this._applyZoomVisual();
+    this._renderZoom();
   }
 
   _resetTracking() {
@@ -479,7 +566,9 @@ export class CameraScanner {
     const cw = c.width, ch = c.height;
     const video = this.el.video;
     const vw = video.videoWidth || 1280, vh = video.videoHeight || 720;
-    const s = Math.max(cw / vw, ch / vh); // object-fit: cover
+    // object-fit: cover; digital zoom scales the video element about its centre
+    const zoom = this.zoomMode === 'digital' ? this.zoom : 1;
+    const s = Math.max(cw / vw, ch / vh) * zoom;
     const dw = vw * s, dh = vh * s;
     return { dx: (cw - dw) / 2, dy: (ch - dh) / 2, dw, dh, vw, vh };
   }
@@ -550,8 +639,9 @@ export class CameraScanner {
   }
 
   /**
-   * Capture a full-resolution frame and hand the blob (+ live quad hint) to
-   * the app.
+   * Capture a full-resolution frame and hand the blob (+ live quad hint, in
+   * the blob's own pixel space) to the app. Digital zoom crops the centre
+   * 1/zoom of the full-resolution still so no detail is lost to upscaling.
    */
   async capture() {
     if (this.busy || !this.running || !this.wantRunning) return;
@@ -563,27 +653,71 @@ export class CameraScanner {
     this._flash();
     try {
       const vw = video.videoWidth, vh = video.videoHeight;
-      const zoomed = Math.abs(this.zoom - 1) > 0.02;
-      const hint = this.autoCrop && this.quad && this.quad.length === 4
-        ? { quad: this.quad.map((p) => ({ x: p.x, y: p.y })), videoW: vw, videoH: vh }
-        : null;
-      let blob = null;
-      if (!zoomed && typeof window.ImageCapture === 'function') {
+      const digital = this.zoomMode === 'digital' && this.zoom > 1.02;
+      const quadVid = this.autoCrop && this.quad && this.quad.length === 4
+        ? this.quad.map((p) => ({ x: p.x, y: p.y })) : null;
+
+      // 1. Grab the sharpest available still frame.
+      let stillBlob = null;
+      if (typeof window.ImageCapture === 'function') {
         try {
           const cap = new window.ImageCapture(this.track);
           const photo = await cap.takePhoto();
-          if (photo && photo.size > 0) blob = photo;
+          if (photo && photo.size > 0) stillBlob = photo;
         } catch { /* fall back to canvas grab */ }
       }
-      if (!blob) {
-        const c = document.createElement('canvas');
-        c.width = vw; c.height = vh;
-        c.getContext('2d').drawImage(video, 0, 0, vw, vh);
-        blob = await new Promise((r) => c.toBlob(r, 'image/jpeg', 0.95));
-        c.width = 0; c.height = 0;
+
+      if (!digital) {
+        let blob = stillBlob;
+        if (!blob) {
+          const c = document.createElement('canvas');
+          c.width = vw; c.height = vh;
+          c.getContext('2d').drawImage(video, 0, 0, vw, vh);
+          blob = await new Promise((r) => c.toBlob(r, 'image/jpeg', 0.95));
+          c.width = 0; c.height = 0;
+        }
+        this.lastCapture = { w: vw, h: vh, zoom: this.zoom, mode: this.zoomMode };
+        if (navigator.vibrate) { try { navigator.vibrate(15); } catch { /* ignore */ } }
+        await this.handlers.onCapture(blob, quadVid ? { quad: quadVid, videoW: vw, videoH: vh } : null);
+      } else {
+        // 2. Digital zoom: decode the still (if any), crop the centre 1/zoom.
+        let bmp = null, srcW = vw, srcH = vh;
+        if (stillBlob && typeof window.createImageBitmap === 'function') {
+          try {
+            bmp = await window.createImageBitmap(stillBlob);
+            const ar = (bmp.width / bmp.height) / (vw / vh);
+            if (ar > 0.96 && ar < 1.04) { srcW = bmp.width; srcH = bmp.height; }
+            else { if (bmp.close) bmp.close(); bmp = null; }
+          } catch { bmp = null; }
+        }
+        const cw = Math.max(16, Math.round(srcW / this.zoom));
+        const ch = Math.max(16, Math.round(srcH / this.zoom));
+        const ox = Math.round((srcW - cw) / 2), oy = Math.round((srcH - ch) / 2);
+        const out = document.createElement('canvas');
+        out.width = cw; out.height = ch;
+        const octx = out.getContext('2d');
+        octx.imageSmoothingEnabled = true;
+        octx.imageSmoothingQuality = 'high';
+        if (bmp) {
+          octx.drawImage(bmp, ox, oy, cw, ch, 0, 0, cw, ch);
+          if (bmp.close) bmp.close();
+        } else {
+          octx.drawImage(video, ox, oy, cw, ch, 0, 0, cw, ch);
+        }
+        const blob = await new Promise((r) => out.toBlob(r, 'image/jpeg', 0.95));
+        out.width = 0; out.height = 0;
+        let hint = null;
+        if (quadVid) {
+          const kx = srcW / vw, ky = srcH / vh;
+          hint = {
+            quad: quadVid.map((p) => ({ x: p.x * kx - ox, y: p.y * ky - oy })),
+            videoW: cw, videoH: ch,
+          };
+        }
+        this.lastCapture = { w: cw, h: ch, zoom: this.zoom, mode: this.zoomMode };
+        if (navigator.vibrate) { try { navigator.vibrate(15); } catch { /* ignore */ } }
+        await this.handlers.onCapture(blob, hint);
       }
-      if (navigator.vibrate) { try { navigator.vibrate(15); } catch { /* ignore */ } }
-      await this.handlers.onCapture(blob, hint);
       this.cooldownUntil = performance.now() + (this.autoCapture ? 1400 : 450);
       this.stableFrames = 0;
       this.history = [];
@@ -633,5 +767,6 @@ export class CameraScanner {
     el.fallback.querySelector('.cam-gal-input').closest('label').querySelector('span').textContent = t('camChooseGallery');
     el.close.setAttribute('aria-label', t('close'));
     el.torch.setAttribute('aria-label', t('camFlash'));
+    this._renderZoom();
   }
 }
