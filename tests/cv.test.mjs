@@ -1,0 +1,247 @@
+/**
+ * Unit tests for the pure-JS CV layer (run with `npm test`, Node >= 20).
+ */
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createRaster, toGray, resizeRaster } from '../web/js/cv/image.js';
+import {
+  orderCorners, warpPerspective, quadOutputSize, rotate90, rotateArbitrary,
+  trimUniformBorders, trimBlackBorders, whitenBorderResidue, quadArea, insetQuad,
+} from '../web/js/cv/geometry.js';
+import { detectQuad } from '../web/js/cv/detect.js';
+import { estimateSkew } from '../web/js/cv/deskew.js';
+import { normalizeIllumination, binarizeSauvola, despeckle } from '../web/js/cv/enhance.js';
+import { processPage, ARCHIVAL_LONG_SIDE } from '../web/js/cv/pipeline.js';
+
+function fillRect(r, x0, y0, w, h, [rr, gg, bb]) {
+  for (let y = y0; y < y0 + h; y++) {
+    for (let x = x0; x < x0 + w; x++) {
+      if (x < 0 || y < 0 || x >= r.width || y >= r.height) continue;
+      const p = (y * r.width + x) * 4;
+      r.data[p] = rr; r.data[p + 1] = gg; r.data[p + 2] = bb; r.data[p + 3] = 255;
+    }
+  }
+}
+
+/** Draw a filled rotated quad (convex) with a given colour. */
+function fillQuad(r, quad, color) {
+  const xs = quad.map((p) => p.x), ys = quad.map((p) => p.y);
+  const minX = Math.floor(Math.min(...xs)), maxX = Math.ceil(Math.max(...xs));
+  const minY = Math.floor(Math.min(...ys)), maxY = Math.ceil(Math.max(...ys));
+  const inside = (x, y) => {
+    let sign = 0;
+    for (let i = 0; i < 4; i++) {
+      const a = quad[i], b = quad[(i + 1) % 4];
+      const c = (b.x - a.x) * (y - a.y) - (b.y - a.y) * (x - a.x);
+      if (Math.abs(c) < 1e-9) continue;
+      const s = Math.sign(c);
+      if (sign === 0) sign = s; else if (s !== sign) return false;
+    }
+    return true;
+  };
+  for (let y = minY; y <= maxY; y++) for (let x = minX; x <= maxX; x++) {
+    if (inside(x + 0.5, y + 0.5)) fillRect(r, x, y, 1, 1, color);
+  }
+}
+
+function makeDocPhoto(w = 800, h = 600, quad = null) {
+  const r = createRaster(w, h, 42, 34, 28); // dark desk
+  quad = quad || [{ x: 120, y: 80 }, { x: 690, y: 95 }, { x: 700, y: 520 }, { x: 100, y: 530 }];
+  fillQuad(r, quad, [250, 249, 246]);
+  // some "text" blocks inside the page
+  for (let i = 0; i < 6; i++) {
+    fillRect(r, 200, 170 + i * 42, 380 - i * 22, 10, [40, 40, 46]);
+  }
+  return { raster: r, quad };
+}
+
+test('orderCorners + quadArea', () => {
+  const q = orderCorners([{ x: 10, y: 90 }, { x: 100, y: 10 }, { x: 12, y: 8 }, { x: 95, y: 99 }]);
+  assert.deepEqual(q.map((p) => [p.x, p.y]), [[12, 8], [100, 10], [95, 99], [10, 90]]);
+  assert.ok(Math.abs(quadArea(q) - 7415) < 8, `area ${quadArea(q)}`);
+});
+
+test('insetQuad shrinks equally', () => {
+  const q = [{ x: 0, y: 0 }, { x: 100, y: 0 }, { x: 100, y: 100 }, { x: 0, y: 100 }];
+  const r = insetQuad(q, 0.01);
+  assert.ok(Math.abs(r[0].x - 1) < 1e-6 && Math.abs(r[2].x - 99) < 1e-6);
+});
+
+test('warpPerspective identity keeps pixels; quad warp maps corners', () => {
+  const src = createRaster(64, 48, 0, 0, 0);
+  fillRect(src, 20, 10, 10, 12, [255, 0, 0]);
+  const ident = [{ x: 0, y: 0 }, { x: 64, y: 0 }, { x: 64, y: 48 }, { x: 0, y: 48 }];
+  const out = warpPerspective(src, ident, 64, 48);
+  const p = (20 + 5 + (10 + 6) * 64) * 4;
+  assert.equal(out.data[p], 255);
+  assert.equal(out.data[p + 1], 0);
+
+  // A page drawn as a quad comes back as a full rectangle.
+  const { raster, quad } = makeDocPhoto();
+  const size = quadOutputSize(quad);
+  const warped = warpPerspective(raster, quad, size.width, size.height);
+  const g = toGray(warped);
+  // Corners of the output are paper (~250), not desk (~35).
+  for (const [x, y] of [[2, 2], [size.width - 3, 2], [size.width - 3, size.height - 3], [2, size.height - 3]]) {
+    assert.ok(g[y * size.width + x] > 220, `corner (${x},${y}) should be paper, got ${g[y * size.width + x]}`);
+  }
+});
+
+test('rotate90 four times is identity; 1 step moves known pixel', () => {
+  const r = createRaster(5, 3, 0, 0, 0);
+  fillRect(r, 0, 0, 1, 1, [255, 255, 255]);
+  let cur = r;
+  for (let i = 0; i < 4; i++) cur = rotate90(cur, 1);
+  assert.equal(cur.width, 5);
+  assert.equal(cur.data[0], 255);
+  const one = rotate90(r, 1);
+  assert.equal(one.width, 3);
+  assert.equal(one.height, 5);
+  // (0,0) -> (h-1-y, x) = (2, 0)
+  assert.equal(one.data[(0 * 3 + 2) * 4], 255);
+});
+
+test('rotateArbitrary + trimUniformBorders recovers dimensions and angle', () => {
+  const r = createRaster(300, 200, 250, 250, 250);
+  fillRect(r, 4, 4, 292, 192, [10, 10, 10]); // content reaches (almost) to the edges
+  const rot = rotateArbitrary(r, 5);
+  assert.ok(rot.width > 300);
+  const trimmed = trimUniformBorders(rot, 100);
+  // trimmed result = axis-aligned bbox of the rotated content
+  const expW = 292 * Math.cos(Math.PI / 36) + 192 * Math.sin(Math.PI / 36);
+  const expH = 292 * Math.sin(Math.PI / 36) + 192 * Math.cos(Math.PI / 36);
+  assert.ok(Math.abs(trimmed.width - expW) <= 4, `width ${trimmed.width} vs ${expW.toFixed(1)}`);
+  assert.ok(Math.abs(trimmed.height - expH) <= 4, `height ${trimmed.height} vs ${expH.toFixed(1)}`);
+});
+
+test('detectQuad finds the page corners within a few pixels', () => {
+  const { raster, quad } = makeDocPhoto();
+  const det = detectQuad(raster);
+  assert.equal(det.source, 'quad');
+  assert.ok(det.confidence > 0.4, `confidence ${det.confidence}`);
+  for (let i = 0; i < 4; i++) {
+    const dx = det.quad[i].x - quad[i].x, dy = det.quad[i].y - quad[i].y;
+    assert.ok(Math.hypot(dx, dy) < 8, `corner ${i} off by ${Math.hypot(dx, dy).toFixed(1)}px`);
+  }
+});
+
+test('detectQuad ignores an inner table on a full-frame page', () => {
+  const r = createRaster(600, 800, 252, 252, 252);
+  // big black-bordered table with strong edges, touching nothing
+  for (let y = 100; y <= 700; y += 40) fillRect(r, 60, y, 480, 3, [20, 20, 20]);
+  fillRect(r, 60, 100, 3, 600, [20, 20, 20]);
+  fillRect(r, 537, 100, 3, 600, [20, 20, 20]);
+  for (let i = 0; i < 12; i++) fillRect(r, 80, 116 + i * 50, 300, 12, [40, 40, 40]);
+  const det = detectQuad(r);
+  assert.equal(det.source, 'full');
+  assert.equal(det.quad[2].x, 600);
+});
+
+test('estimateSkew recovers a synthetic skew angle', () => {
+  // horizontal dark "text lines" then rotate the whole page clockwise.
+  const r = createRaster(700, 900, 252, 252, 252);
+  for (let line = 0; line < 14; line++) {
+    const y = 120 + line * 48;
+    for (let x = 90; x < 600; x += 26) fillRect(r, x, y, 17, 6, [25, 25, 25]);
+  }
+  const skewed = rotateArbitrary(r, 2.5);
+  const angle = estimateSkew(skewed);
+  assert.ok(Math.abs(angle + 2.5) < 0.35, `expected ≈ -2.5°, got ${angle}`);
+
+  // straight page → ~0
+  assert.equal(estimateSkew(r), 0);
+});
+
+test('trimBlackBorders + whitenBorderResidue clean page borders', () => {
+  const r = createRaster(400, 500, 20, 20, 20);
+  fillRect(r, 30, 30, 340, 440, [250, 250, 250]);
+  fillRect(r, 60, 80, 200, 8, [30, 30, 30]);
+  fillRect(r, 30, 470, 340, 8, [150, 150, 150]); // residual sliver touching bottom
+  const cropped = trimBlackBorders(r);
+  assert.ok(cropped.width <= 360 && cropped.height <= 460, `${cropped.width}x${cropped.height}`);
+  const g = toGray(cropped);
+  assert.ok(g[5 * cropped.width + 5] > 200);
+  const n = whitenBorderResidue(cropped, { darkLevel: 170, haloLevel: 200 });
+  assert.ok(n > 100 || n === 0); // sliver may already be cropped; function must not throw
+});
+
+test('normalizeIllumination flattens uneven lighting', () => {
+  const w = 300, h = 300;
+  const r = createRaster(w, h);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      // paper brightness fades from 250 (left) to 130 (right) with a warm cast
+      const v = 250 - (120 * x) / w;
+      const p = (y * w + x) * 4;
+      r.data[p] = v; r.data[p + 1] = v * 0.95; r.data[p + 2] = v * 0.85; r.data[p + 3] = 255;
+    }
+  }
+  fillRect(r, 40, 60, 120, 10, [30, 30, 30]);
+  fillRect(r, 40, 200, 120, 10, [30, 30, 30]);
+  normalizeIllumination(r, { strength: 1, whiteBalance: true });
+  const g = toGray(r);
+  const lum = (x, y) => g[y * w + x];
+  assert.ok(lum(150, 20) > 235 && lum(280, 20) > 235, `paper should be white: ${lum(150, 20)}, ${lum(280, 20)}`);
+  assert.ok(lum(60, 64) < 110, `text should stay dark: ${lum(60, 64)}`);
+});
+
+test('binarizeSauvola + despeckle produce clean bilevel output', () => {
+  const w = 240, h = 160;
+  const r = createRaster(w, h);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const v = 235 - (90 * x) / w;
+    const p = (y * w + x) * 4;
+    r.data[p] = r.data[p + 1] = r.data[p + 2] = v; r.data[p + 3] = 255;
+  }
+  fillRect(r, 30, 40, 10, 10, [20, 20, 20]);
+  fillRect(r, 180, 90, 10, 10, [20, 20, 20]);
+  fillRect(r, 100, 20, 1, 1, [40, 40, 40]); // dust speck
+  binarizeSauvola(r, { k: 0.2 });
+  const g = toGray(r);
+  assert.ok(g[45 * w + 35] < 60, 'text dark');
+  assert.ok(g[95 * w + 185] < 60, 'text dark on darker paper');
+  assert.ok(g[10 * w + 10] > 200, 'background white');
+  const removed = despeckle(r, 6);
+  assert.equal(removed, 1);
+  const g2 = toGray(r);
+  assert.ok(g2[20 * w + 100] > 200, 'speck is whitened');
+  assert.ok(g2[45 * w + 35] < 60, 'real text survives despeckle');
+});
+
+test('pipeline: archival output is 300 DPI A4 long side and clean', async () => {
+  const { raster, quad } = makeDocPhoto(800, 600);
+  const stages = [];
+  const res = await processPage(raster, { quad, filter: 'archival' }, (s) => { stages.push(s); });
+  assert.equal(Math.max(res.raster.width, res.raster.height), ARCHIVAL_LONG_SIDE);
+  assert.ok(Math.abs(res.dpi - 300) < 1.5, `dpi ${res.dpi}`);
+  assert.ok(stages.includes('warp') && stages.includes('enhance'));
+  const g = toGray(res.raster);
+  const { width: w, height: h } = res.raster;
+  assert.ok(g[3 * w + 3] > 200, 'corner is clean');
+
+  const bw = await processPage(raster, { quad, filter: 'archival_bw' });
+  const gb = toGray(bw.raster);
+  let white = 0, black = 0;
+  for (let i = 0; i < gb.length; i += 97) { if (gb[i] > 200) white++; else if (gb[i] < 60) black++; }
+  assert.ok(white > black, 'bilevel page is mostly white');
+  assert.ok(black > 20, 'text survives binarization');
+});
+
+test('pipeline: original keeps raw warp, auto trims & stays small for preview', async () => {
+  const { raster, quad } = makeDocPhoto(800, 600);
+  const orig = await processPage(raster, { quad, filter: 'original' });
+  assert.ok(orig.raster.width < 650 && orig.raster.height < 500);
+  const prev = await processPage(raster, { quad, filter: 'archival', preview: true });
+  assert.ok(Math.max(prev.raster.width, prev.raster.height) <= 422);
+});
+
+test('resizeRaster area-averaging keeps average colour', () => {
+  const r = createRaster(100, 100, 10, 20, 30);
+  fillRect(r, 0, 0, 50, 100, [200, 100, 0]);
+  const small = resizeRaster(r, 10, 10);
+  assert.equal(small.width, 10);
+  const p = (5 * 10 + 2) * 4;
+  assert.ok(Math.abs(small.data[p] - 200) < 6);
+  const q = (5 * 10 + 8) * 4;
+  assert.ok(Math.abs(small.data[q] - 10) < 6);
+});

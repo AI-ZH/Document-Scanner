@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, maximum-scale=1, user-scalable=no">
+  <title>Document Scanner</title>
+  <meta name="description" content="Mobile document scanner: capture with your camera, auto-detect edges, straighten, enhance, merge pages and export searchable double-layer OCR PDFs — entirely on your device.">
+  <meta name="theme-color" content="#F3F5F9" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#0B1220" media="(prefers-color-scheme: dark)">
+  <link rel="manifest" href="./manifest.webmanifest">
+  <link rel="icon" type="image/png" sizes="32x32" href="./icons/favicon-32.png">
+  <link rel="icon" type="image/svg+xml" href="./icons/favicon.svg">
+  <link rel="apple-touch-icon" href="./icons/apple-touch-icon.png">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <meta name="apple-mobile-web-app-title" content="Doc Scanner">
+  <meta name="format-detection" content="telephone=no">
+  <link rel="stylesheet" href="./css/app.css">
+  <script type="module" src="./js/app.js"></script>
+</head>
+<body>
+  <div id="app" class="app-root">
+    <div class="boot-splash" role="status" aria-live="polite">
+      <span class="spinner"></span>
+      <span>Loading…</span>
+    </div>
+  </div>
+
+  <div id="boot-fallback" class="boot-fallback" hidden>
+    <div class="boot-card">
+      <strong>Couldn’t finish loading</strong>
+      <p>Some app files didn’t arrive — this usually means a flaky network on the first visit. Check your connection and try again.</p>
+      <p lang="zh-CN">部分程序文件未能加载（通常是首次打开时网络不稳定）。请检查网络后重试。</p>
+      <button type="button" class="btn btn-primary" id="boot-retry">Retry / 重试</button>
+    </div>
+  </div>
+
+  <input type="file" id="global-import" accept="image/*" hidden>
+
+  <div id="busy-root" class="busy-overlay" hidden>
+    <div class="busy-card" role="status" aria-live="polite">
+      <span class="spinner"></span>
+      <span class="busy-text">Loading…</span>
+    </div>
+  </div>
+
+  <div id="modal-root"></div>
+  <div id="toast-root" class="toast-root" aria-live="polite"></div>
+
+  <script>
+    // Boot watchdog: if a module fails to load on a flaky first visit, offer a retry instead of a blank screen.
+    (function () {
+      function booted() {
+        var app = document.getElementById('app');
+        return !!(app && app.children.length && !app.querySelector('.boot-splash'));
+      }
+      function check() {
+        if (booted()) return;
+        var fb = document.getElementById('boot-fallback');
+        var app = document.getElementById('app');
+        if (app) app.style.display = 'none';
+        if (fb) fb.hidden = false;
+      }
+      document.addEventListener('click', function (e) {
+        if (e.target && e.target.id === 'boot-retry') location.reload();
+      });
+      window.addEventListener('load', function () {
+        setTimeout(check, 4000);
+        setTimeout(check, 10000);
+      });
+    })();
+  </script>
+  <noscript>
+    <div class="noscript">Document Scanner needs JavaScript to run. Everything is processed locally in your browser.</div>
+  </noscript>
+</body>
+</html>

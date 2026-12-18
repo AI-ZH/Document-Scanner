@@ -1,0 +1,76 @@
+plugins {
+    id 'com.android.application'
+}
+
+def webDir = rootProject.file('../web')
+def wwwAssets = file('src/main/assets/www')
+
+// The APK bundles the exact same static PWA that is published to GitHub Pages.
+tasks.register('syncWebAssets', Sync) {
+    description = 'Copies web/ into app/src/main/assets/www'
+    from(webDir) {
+        exclude '**/.DS_Store'
+    }
+    into(wwwAssets)
+}
+tasks.named('preBuild') { dependsOn 'syncWebAssets' }
+
+android {
+    namespace 'com.aizh.documentscanner'
+    compileSdk 34
+
+    defaultConfig {
+        applicationId 'com.aizh.documentscanner'
+        minSdk 29
+        targetSdk 34
+        versionCode 1
+        versionName '1.0.0'
+        resourceConfigurations += ['en', 'zh']
+    }
+
+    signingConfigs {
+        release {
+            // Provide -PDS_KEYSTORE=... -PDS_KEY_ALIAS=... -PDS_STORE_PASSWORD=... -PDS_KEY_PASSWORD=...
+            // or let the release build fall back to the debug key (see buildTypes below).
+            if (project.hasProperty('DS_KEYSTORE')) {
+                storeFile rootProject.file(project.property('DS_KEYSTORE'))
+                storePassword project.property('DS_STORE_PASSWORD')
+                keyAlias project.property('DS_KEY_ALIAS')
+                keyPassword project.property('DS_KEY_PASSWORD')
+            }
+        }
+    }
+
+    buildTypes {
+        debug {
+            applicationIdSuffix '.debug'
+            versionNameSuffix '-debug'
+        }
+        release {
+            minifyEnabled false
+            shrinkResources false
+            signingConfig project.hasProperty('DS_KEYSTORE') ? signingConfigs.release : signingConfigs.debug
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    // Keep already-compressed OCR payloads (gzipped traineddata, wasm-embedded JS)
+    // STORED in the APK so the asset loader can stream them without re-inflating.
+    androidResources {
+        noCompress.add('gz')
+        noCompress.add('wasm')
+    }
+
+    lint {
+        abortOnError false
+        checkReleaseBuilds false
+    }
+}
+
+dependencies {
+    implementation 'androidx.core:core:1.13.1'
+}

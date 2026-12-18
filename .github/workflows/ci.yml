@@ -1,0 +1,30 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  unit-tests:
+    name: Unit tests (CV pipeline, PDF writer, ZIP)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Run node tests
+        run: npm test
+      - name: Verify PDF output with independent parsers
+        run: |
+          python3 -m pip install --quiet pymupdf pypdf
+          python3 tools/verify_pdf.py tests/.out/double-layer.pdf '["QUARTERLY","ARCHIVE","文档扫描服务合同","双层PDF","档案级","Archival"]' > /dev/null && echo "PDF verified"
+      - name: Service worker manifest is up to date
+        run: |
+          node tools/build-sw.mjs
+          git diff --exit-code web/sw.js || (echo "::error::web/sw.js is stale — run 'npm run sw' and commit" && exit 1)

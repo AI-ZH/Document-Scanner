@@ -1,0 +1,24 @@
+# Node / tooling
+node_modules/
+__pycache__/
+*.pyc
+.DS_Store
+
+# Test & build output
+tests/.out/
+dist/
+*.log
+
+# Android
+android/.gradle/
+android/local.properties
+android/build/
+android/app/build/
+android/app/src/main/assets/www/
+android/keystore/
+android/keystore.properties
+*.jks
+*.keystore
+
+# Generated service worker is committed, but keep map files out
+web/**/*.map

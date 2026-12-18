@@ -1,0 +1,353 @@
+#!/usr/bin/env python3
+"""End-to-end test for Document Scanner (web/PWA) in headless Chromium.
+
+Covers: import photos → edge detection → editor → archival reprocess → corner
+editor (drag + apply) → OCR double-layer PDF export → images ZIP export →
+language switch → live camera scan with a fake video device.
+
+Usage:  python3 tests/e2e/run_e2e.py [--no-camera] [--keep-shots]
+Requires: playwright (python), chromium, ffmpeg, PyMuPDF + pypdf (for PDF check).
+
+Outputs: docs/screenshots/*.png, tests/.out/e2e-ocr.pdf, tests/.out/e2e-images.zip
+"""
+import base64
+import functools
+import http.server
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import zipfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.abspath(os.path.join(HERE, "..", ".."))
+WEB = os.path.join(ROOT, "web")
+FIX = os.path.join(ROOT, "tests", "fixtures")
+OUT = os.path.join(ROOT, "tests", ".out")
+SHOTS = os.path.join(ROOT, "docs", "screenshots")
+os.makedirs(OUT, exist_ok=True)
+os.makedirs(SHOTS, exist_ok=True)
+
+CHROME = os.environ.get("CHROMIUM_PATH", "/usr/local/bin/chromium")
+if not os.path.exists(CHROME):
+    CHROME = None
+
+args = sys.argv[1:]
+NO_CAMERA = "--no-camera" in args
+
+from playwright.sync_api import sync_playwright  # noqa: E402
+
+
+def free_port():
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    p = s.getsockname()[1]
+    s.close()
+    return p
+
+
+def start_server():
+    port = free_port()
+    class Quiet(http.server.SimpleHTTPRequestHandler):
+        def log_message(self, *a, **k):
+            pass
+    handler = functools.partial(Quiet, directory=WEB)
+    httpd = http.server.ThreadingHTTPServer(("127.0.0.1", port), handler)
+    t = threading.Thread(target=httpd.serve_forever, daemon=True)
+    t.start()
+    return port, httpd
+
+
+def make_fake_video(tmp):
+    """Letterbox photo_contract.jpg into a 1280x720 4s y4m loop for the fake camera."""
+    out = os.path.join(tmp, "fake_cam.y4m")
+    cmd = [
+        "ffmpeg", "-y", "-loop", "1", "-i", os.path.join(FIX, "photo_contract.jpg"),
+        "-t", "4", "-r", "12",
+        "-vf", "scale=960:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2:color=0x8a8f98",
+        "-pix_fmt", "yuv420p", out,
+    ]
+    r = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    if r.returncode != 0:
+        print(r.stderr.decode()[-400:])
+        raise SystemExit("ffmpeg failed to build fake camera video")
+    return out
+
+
+def shot(page, name):
+    path = os.path.join(SHOTS, name)
+    page.screenshot(path=path)
+    print("  screenshot →", os.path.relpath(path, ROOT))
+
+
+def blob_to_file(page, path):
+    b64 = page.evaluate("""async () => {
+        const buf = new Uint8Array(await window.__lastExport.blob.arrayBuffer());
+        let s = ''; const CH = 0x8000;
+        for (let i = 0; i < buf.length; i += CH) s += String.fromCharCode.apply(null, buf.subarray(i, i + CH));
+        return btoa(s);
+    }""")
+    data = base64.b64decode(b64)
+    with open(path, "wb") as f:
+        f.write(data)
+    return len(data)
+
+
+def main():
+    port, httpd = start_server()
+    base = f"http://127.0.0.1:{port}/index.html"
+    tmp = tempfile.mkdtemp(prefix="ds-e2e-")
+    fake_video = None
+    if not NO_CAMERA:
+        try:
+            fake_video = make_fake_video(tmp)
+        except SystemExit as e:
+            print("WARN:", e)
+
+    logs = []
+    failures = []
+
+    def check(cond, msg):
+        if cond:
+            print("  ✓", msg)
+        else:
+            print("  ✗ FAIL:", msg)
+            failures.append(msg)
+
+    with sync_playwright() as p:
+        launch_args = [
+            "--no-sandbox", "--disable-gpu", "--enable-unsafe-swiftshader",
+            "--use-fake-device-for-media-stream", "--use-fake-ui-for-media-stream",
+        ]
+        if fake_video:
+            launch_args.append(f"--use-file-for-fake-video-capture={fake_video}")
+        browser = p.chromium.launch(executable_path=CHROME, headless=True, args=launch_args)
+        ctx = browser.new_context(
+            viewport={"width": 390, "height": 844}, device_scale_factor=2,
+            is_mobile=True, has_touch=True, locale="en-US",
+            permissions=["camera"],
+        )
+        page = ctx.new_page()
+        page.on("console", lambda m: logs.append(f"[{m.type}] {m.text}") if m.type in ("error", "warning") else None)
+        page.on("pageerror", lambda e: logs.append(f"[pageerror] {e}"))
+
+        def wait_editor_ready(timeout=90000):
+            page.wait_for_selector(".view-editor", timeout=timeout)
+            page.wait_for_function("""() => {
+                const b = document.querySelector('.preview-busy');
+                const img = document.querySelector('.preview-img');
+                return (!b || b.hidden) && img && img.src && img.naturalWidth > 0;
+            }""", timeout=timeout)
+
+        def wait_reprocessed(prev_ts):
+            page.wait_for_function("""(prev) => {
+                const s = window.__ds.state; const d = s.doc;
+                if (!d) return false;
+                const p = d.pages[s.pageIndex];
+                const busy = document.querySelector('.preview-busy');
+                const img = document.querySelector('.preview-img');
+                return p && p.processedAt > prev && (!busy || busy.hidden) && img && img.naturalWidth > 0 && !s.busy;
+            }""", arg=prev_ts, timeout=90000)
+
+        print("1. Load home (English)")
+        page.goto(base, wait_until="load")
+        page.wait_for_selector(".view-home h1", timeout=15000)
+        check(page.inner_text("h1").strip() == "Document Scanner", "home renders in English")
+        page.wait_for_timeout(500)
+
+        print("2. Import two photos → editor")
+        page.click('[data-act="home-import"]')
+        page.set_input_files("#global-import", [f"{FIX}/photo_contract.jpg", f"{FIX}/photo_report.jpg"])
+        wait_editor_ready()
+        info = page.evaluate("""() => { const d = window.__ds.state.doc; return d.pages.map(p => ({w:p.outW,h:p.outH,dpi:p.dpi,filter:p.filter,det:p.detected,skew:p.skew,c:p.corners})); }""")
+        print("  pages:", json.dumps([{k: v for k, v in x.items() if k != 'c'} for x in info]))
+        check(len(info) == 2, "two pages created")
+        check(info[0]["det"] is True and info[0]["c"] is not None, "page 1 corners auto-detected")
+        c0 = info[0]["c"]
+        check(abs(c0[0]["x"] - 318) < 8 and abs(c0[0]["y"] - 118) < 8, f"page 1 TL corner ≈ ground truth ({c0[0]})")
+        check(info[0]["w"] > 900 and info[0]["h"] > 900, "page 1 perspective-corrected")
+        check(info[1]["h"] > info[1]["w"], "page 2 portrait-rotated upright")
+        page.wait_for_timeout(300)
+        shot(page, "editor.png")
+
+        print("3. Archival filter (A4 · 300 DPI)")
+        prev = page.evaluate("() => window.__ds.state.doc.pages[0].processedAt")
+        page.click('.filter-chip[data-filter="archival"]')
+        wait_reprocessed(prev)
+        a = page.evaluate("() => { const p = window.__ds.state.doc.pages[0]; return {w:p.outW,h:p.outH,dpi:p.dpi,f:p.filter}; }")
+        print("  archival:", a)
+        check(max(a["w"], a["h"]) == 3508, "archival long side = 3508 px (A4 @ 300 DPI)")
+        check(a["dpi"] >= 299, "archival dpi ≈ 300")
+        check(page.locator(".meta-tag").count() == 1, "archival tag shown")
+        page.wait_for_timeout(250)
+        shot(page, "archival.png")
+
+        print("4. Back to Auto, select page 2")
+        prev = page.evaluate("() => window.__ds.state.doc.pages[0].processedAt")
+        page.click('.filter-chip[data-filter="auto"]')
+        wait_reprocessed(prev)
+        page.click('.thumb[data-index="1"]')
+        page.wait_for_timeout(500)
+        check(page.evaluate("() => window.__ds.state.pageIndex") == 1, "page 2 selected")
+        page.click('.thumb[data-index="0"]')
+        page.wait_for_timeout(400)
+
+        print("5. Corner editor: drag corner + loupe + apply")
+        page.click('[data-act="editor-crop"]')
+        page.wait_for_selector(".view-crop .crop-canvas", timeout=15000)
+        page.wait_for_timeout(400)
+        rect = page.evaluate("""() => {
+            const s = window.__ds.state.crop; const c = document.querySelector('.crop-canvas').getBoundingClientRect();
+            const p = s.corners[0];
+            return {x: c.left + (s.fit.ox + p.x * s.fit.scale) / s.dpr, y: c.top + (s.fit.oy + p.y * s.fit.scale) / s.dpr, dpr: s.dpr};
+        }""")
+        before = page.evaluate("() => window.__ds.state.crop.corners[0]")
+        page.mouse.move(rect["x"] + 4, rect["y"] + 4)
+        page.mouse.down()
+        page.mouse.move(rect["x"] + 26, rect["y"] - 18, steps=6)
+        page.wait_for_timeout(150)
+        check(page.evaluate("() => !document.querySelector('.crop-loupe').hidden"), "loupe visible while dragging")
+        shot(page, "crop.png")
+        page.mouse.up()
+        after = page.evaluate("() => window.__ds.state.crop.corners[0]")
+        check(abs(after["x"] - before["x"]) > 3 or abs(after["y"] - before["y"]) > 3, "corner moved by drag")
+        prev = page.evaluate("() => window.__ds.state.doc.pages[0].processedAt")
+        page.click(".crop-apply")
+        wait_editor_ready()
+        page.wait_for_function("(prev) => window.__ds.state.doc && window.__ds.state.doc.pages[0].processedAt > prev", arg=prev, timeout=60000)
+        cnew = page.evaluate("() => window.__ds.state.doc.pages[0].corners[0]")
+        check(abs(cnew["x"] - cnew["x"]) == 0 and abs(cnew["x"] - c0[0]["x"]) > 3, f"new corners persisted ({cnew})")
+        page.wait_for_timeout(300)
+
+        print("6. Export double-layer OCR PDF (zh + en)")
+        page.click('[data-act="editor-export"]')
+        page.wait_for_selector("#exp-go", timeout=10000)
+        page.wait_for_timeout(400)
+        shot(page, "export.png")
+        page.fill("#exp-name", "e2e-ocr")
+        page.click("#exp-go")
+        page.wait_for_selector("#exp-result:not([hidden])", timeout=300000)
+        page.wait_for_timeout(400)
+        shot(page, "export-done.png")
+        done_txt = page.inner_text("#exp-done-sub")
+        print("  export result:", done_txt, "|", page.evaluate("() => window.__lastExport.filename"))
+        pdf_path = os.path.join(OUT, "e2e-ocr.pdf")
+        size = blob_to_file(page, pdf_path)
+        check(size > 30000, f"PDF blob saved ({size} bytes)")
+        check(page.evaluate("() => window.__lastExport.filename") == "e2e-ocr.pdf", "custom filename applied")
+        r = subprocess.run([sys.executable, os.path.join(ROOT, "tools", "verify_pdf.py"), pdf_path, json.dumps(["QUARTERLY", "ARCHIVE", "文档", "扫描", "Archival enhancement"])], capture_output=True, text=True)
+        rep = json.loads(r.stdout)
+        text_all = rep.pop("text", "")
+        print("  pdf:", json.dumps({k: rep[k] for k in ("pages", "pypdf_pages", "page_info", "ok")}, ensure_ascii=False)[:900])
+        open(os.path.join(OUT, "e2e-ocr.txt"), "w", encoding="utf-8").write(text_all)
+        check(rep["pages"] == 2, "PDF has 2 pages")
+        check(rep.get("pypdf_pages") == 2, "pypdf reads 2 pages")
+        check(all(p["images"] >= 1 for p in rep["page_info"]), "every page has an image layer")
+        hits_all = [h["term"] for p in rep["page_info"] for h in p.get("hits", [])]
+        print("  search hits:", hits_all)
+        check(any("QUARTERLY" in x or "ARCHIVE" in x for x in hits_all), "English OCR text is searchable with coordinates")
+        check(any(x in ("文档", "扫描", "档案", "双层") for x in hits_all), "Chinese OCR text is searchable with coordinates")
+        check(all(len(p.get("hits", [])) > 0 for p in rep["page_info"]), "both pages carry searchable text")
+
+        print("7. Export images (all pages → ZIP)")
+        page.click("#exp-again")
+        page.click('#exp-tabs .seg-btn[data-val="images"]')
+        page.wait_for_timeout(200)
+        page.fill("#exp-name", "e2e-images")
+        page.click("#exp-go")
+        page.wait_for_selector("#exp-result:not([hidden])", timeout=120000)
+        zip_path = os.path.join(OUT, "e2e-images.zip")
+        zsize = blob_to_file(page, zip_path)
+        zf = zipfile.ZipFile(zip_path)
+        names = zf.namelist()
+        print("  zip:", names, zsize, "bytes")
+        check(len(names) == 2 and all(n.endswith(".jpg") for n in names), "ZIP contains 2 JPG files")
+        check(all(zf.getinfo(n).file_size > 20000 for n in names), "ZIP images have real content")
+        check(zf.testzip() is None, "ZIP CRC valid")
+        page.click(".sheet-close")
+        page.wait_for_timeout(350)
+
+        print("8. Home with saved documents")
+        page.click('[data-act="editor-back"]')
+        page.wait_for_selector(".view-home .doc-item", timeout=10000)
+        page.wait_for_timeout(400)
+        check(page.locator(".doc-item").count() == 1, "one document listed on home")
+        shot(page, "home.png")
+
+        print("9. Chinese UI")
+        page.click('[data-act="home-lang"]')
+        page.wait_for_timeout(500)
+        check("扫描文档" in page.inner_text(".hero-card h2"), "home switches to Chinese")
+        shot(page, "home-zh.png")
+        page.click(".doc-open")
+        wait_editor_ready()
+        check("导出" in page.inner_text('[data-act="editor-export"]'), "editor bar in Chinese")
+        page.wait_for_timeout(300)
+        shot(page, "editor-zh.png")
+        page.click('[data-act="editor-back"]')
+        page.wait_for_timeout(500)
+        page.click('[data-act="home-lang"]')
+        page.wait_for_timeout(400)
+
+        print("10. Settings sheet")
+        page.click('[data-act="home-settings"]')
+        page.wait_for_selector("#set-lang", timeout=8000)
+        page.wait_for_timeout(500)
+        shot(page, "settings.png")
+        check(page.locator("#set-usage").inner_text() != "Loading…", "storage usage resolved")
+        page.click(".sheet-close")
+        page.wait_for_timeout(350)
+
+        if not NO_CAMERA and fake_video:
+            print("11. Live camera scan (fake video device)")
+            page.click('[data-act="home-scan"]')
+            page.wait_for_selector(".view-camera .cam-video", timeout=15000)
+            page.wait_for_timeout(2500)
+            status = page.evaluate("() => document.querySelector('.cam-status-text').textContent")
+            print("  camera status:", status)
+            page.wait_for_timeout(600)
+            shot(page, "scanner.png")
+            ok_stream = page.evaluate("() => { const v = document.querySelector('.cam-video'); return v && v.videoWidth > 0; }")
+            check(ok_stream, "camera stream is live")
+            check(status != "Looking for document edges…" or ok_stream, "edge detection overlay active or stream live")
+            page.click(".cam-shutter")
+            page.wait_for_function("() => window.__ds.state.scanDoc && window.__ds.state.scanDoc.pages.length >= 1", timeout=20000)
+            page.wait_for_timeout(500)
+            check(page.inner_text(".cam-done-btn").startswith("Done (1)"), "shutter adds a page (Done (1))")
+            shot(page, "scanner-captured.png")
+            page.click(".cam-done-btn")
+            wait_editor_ready(120000)
+            sp = page.evaluate("() => { const p = window.__ds.state.doc.pages[0]; return {w:p.outW,h:p.outH,filter:p.filter,det:p.detected}; }")
+            print("  scanned page:", sp)
+            check(sp["w"] > 300 and sp["h"] > 300, "camera capture processed into a page")
+            page.click('[data-act="editor-back"]')
+            page.wait_for_selector(".view-home .doc-item", timeout=10000)
+            page.wait_for_timeout(500)
+            check(page.locator(".doc-item").count() == 2, "scanned document appears on home")
+            shot(page, "home-scanned.png")
+
+        browser.close()
+
+    httpd.shutdown()
+    shutil.rmtree(tmp, ignore_errors=True)
+
+    errs = [l for l in logs if "error" in l.lower() and "favicon" not in l.lower()]
+    if errs:
+        print("\nConsole errors/warnings during run:")
+        for l in errs[:20]:
+            print("  ", l)
+    print("\n==== E2E RESULT ====")
+    if failures:
+        print("FAILED:", len(failures))
+        for f in failures:
+            print("  -", f)
+        sys.exit(1)
+    print("ALL CHECKS PASSED")
+
+
+if __name__ == "__main__":
+    main()

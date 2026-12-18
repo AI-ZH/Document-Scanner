@@ -1,0 +1,171 @@
+# Document Scanner
+
+**Turn your phone into a fast, private, archival-grade document scanner.**
+Capture pages with the camera (or import photos), let the app find the paper edges, straighten, clean and enhance them, combine multiple pages, and export a single **PDF — optionally a searchable double-layer PDF with an invisible OCR text layer** — or plain images. Everything runs **100% on your device**: no server, no upload, no account.
+
+<p>
+  <a href="https://ai-zh.github.io/Document-Scanner/"><b>▶ Try the Web App</b></a> ·
+  <a href="https://github.com/AI-ZH/Document-Scanner/releases/latest"><b>⬇ Download Android APK</b></a>
+</p>
+
+| Home | Live scan | Editor | Archival mode |
+| --- | --- | --- | --- |
+| ![Home](docs/screenshots/home.png) | ![Live scanner](docs/screenshots/scanner.png) | ![Editor](docs/screenshots/editor.png) | ![Archival](docs/screenshots/archival.png) |
+| **Adjust corners** | **Export (OCR double-layer PDF)** | **Done** | **中文界面** |
+| ![Crop editor](docs/screenshots/crop.png) | ![Export sheet](docs/screenshots/export.png) | ![Export done](docs/screenshots/export-done.png) | ![Chinese UI](docs/screenshots/editor-zh.png) |
+
+<p align="center"><sub>English & 简体中文 UI are both built in — switch with one tap (🌐) or follow your system language.</sub></p>
+
+---
+
+## Features
+
+### 📷 Scan
+- **Live camera scanner** — real-time document edge detection with a glowing quad overlay on the viewfinder, 4-corner stabilisation, torch toggle, and an optional **auto-capture** mode that fires once the page is held still for ~0.6 s.
+- **Batch capture** — shoot page after page without leaving the camera; tap **Done (n)** to merge them into one document.
+- **Camera → images** — every capture is also kept as a normal image page, so you can export scans as JPG/PNG (single file or ZIP) instead of PDF.
+- **Import photos** — pick one or many images from the gallery; EXIF orientation is applied automatically.
+- **Graceful fallback** — if camera access is denied the app offers the system camera (`capture`) or gallery picker instead.
+
+### 🖼️ Document processing
+- **Automatic edge detection & perspective correction** (pure JavaScript CV: Sobel → Otsu → connected components → convex hull → polygon simplification → sub-pixel edge refinement; robust against tables and full-frame pages).
+- **Manual corner fine-tuning** — drag the four corners with a magnifier loupe for pixel-level precision, or tap *Auto detect / Reset*.
+- **Auto-straighten (deskew)** — projection-profile deskew with 0.1° refinement; toggle it on/off per page.
+- **Edge / black-border cleanup** — trims residual dark borders after warping and whitens anti-aliased edge fringes; toggle it on/off per page.
+- **7 page filters**
+  | Filter | What it does |
+  | --- | --- |
+  | Original | Perspective fix only |
+  | Auto | Shadow removal, paper whitening, contrast stretch — best all-rounder |
+  | Color | Richer saturation for stamps, seals and colour charts |
+  | Grayscale | Clean grayscale text, smaller files |
+  | B&W | Sauvola adaptive binarization + despeckle |
+  | **Archival** | **A4 · 300 DPI** pipeline: perspective fix → border cleanup → median denoise → illumination normalisation → deskew → contrast stretch → unsharp mask → resample to 3508 px long side |
+  | **Archival B&W** | **A4 · 300 DPI** bilevel: normalise → grayscale → deskew → Sauvola binarization → despeckle → 3508 px |
+- **Rotate 90°**, **remove page**, **reorder/add pages** (continue scanning or import more).
+
+### 📄 Export
+- **PDF** — one multi-page PDF from any number of pages. Page size *Fit to image*, *A4* or *Letter*; quality *Standard* / *High*; custom file name.
+- **Searchable double-layer PDF (OCR)** — tesseract.js (WASM) runs locally and writes an **invisible text layer** above each page image, so the PDF looks identical to the scan but is searchable, selectable and copyable in any PDF reader. OCR languages: **Chinese + English**, English, or 简体中文. OCR results are cached per page, so re-exporting is instant.
+- **Images** — export pages as JPG or PNG, all pages as a ZIP or just the current page.
+- **Save / Share** — in the browser the file downloads (or uses the Web Share API); in the Android app it is written to **Downloads** via MediaStore or opened in the system share sheet.
+
+### 🎨 Experience
+- Mobile-first UI with large touch targets, safe-area insets, bottom sheets, light **and** dark theme, and full **English / 简体中文** localisation.
+- **PWA**: installable to the home screen on Android/iOS/desktop, works completely offline via a content-hashed service-worker precache.
+- **Android app**: the same web app bundled in a tiny WebView shell — **no INTERNET permission is requested**, so the "nothing leaves your phone" promise is enforced by the OS.
+- Documents, page originals, processed pages and OCR caches are stored in **IndexedDB** on-device; nothing is synced anywhere.
+
+---
+
+## How it works
+
+```
+camera frame / imported photo
+        │
+        ▼
+ detectQuad ── Sobel edges → Otsu → dilate → components → convex hull → 4-corner polygon
+        │            → sub-pixel edge-line refinement (PCA) → stability / contrast checks
+        ▼
+ warpPerspective (inverse homography, sub-pixel bilinear sampling)
+        │
+        ├─ rotate 90° (if needed)      ├─ trimBlackBorders + whitenBorderResidue
+        ├─ illumination normalisation  ├─ Sauvola binarization + despeckle
+        ├─ estimateSkew + rotate       ├─ median denoise + unsharp mask
+        └─ archival: resample to A4 @ 300 DPI (3508 px long side)
+        │
+        ▼
+ JPEG (colour/gray) or PNG (bilevel)  ──►  IndexedDB
+        │
+        ▼
+ Export:  PdfBuilder  ──►  PDF with page image XObject + invisible text layer
+                          (Helvetica/WinAnsi for ASCII, STSong-Light CID + ToUnicode CMap for CJK)
+         ZipWriter   ──►  .zip of images (STORE, UTF-8 names)
+```
+
+- **No OpenCV.js, no pdf-lib, no build step** — the computer-vision pipeline (`web/js/cv/`), PDF writer (`web/js/export/pdf-writer.js`) and ZIP writer are original, dependency-free ES modules that also run under Node for unit tests.
+- **OCR** uses vendored [tesseract.js](https://github.com/naptha/tesseract.js) 5.1.1 + `tessdata_fast` models, loaded lazily from `web/vendor/` (fully offline).
+- **Double-layer PDF**: each page is an image XObject drawn full-bleed; OCR words are placed with a text matrix scaled to their bounding boxes, rendered in text render mode `3` (invisible) with horizontal scaling so selection highlights align with the printed text. A self-contained `ToUnicode` CMap maps the Identity-H glyph IDs of the built-in `STSong-Light` CID font back to UTF-16, which makes both PyMuPDF and pypdf extract the original Chinese/English text.
+
+### "Archival grade" in practice
+The *Archival* filters target A4 output at 300 DPI (3508 px long side) with: automatic straightening, black-border removal, illumination flattening (removes phone shadows and colour cast), median denoising, contrast stretch on percentiles, unsharp masking, and (for archival B&W) Sauvola binarisation with speckle removal. Bilevel pages are embedded in the PDF as Flate-compressed 8-bit grayscale for maximum text fidelity and small files.
+
+---
+
+## Install / Use
+
+### 1. Web app (PWA)
+Open **https://ai-zh.github.io/Document-Scanner/** in Chrome / Edge / Safari.
+- **Install to home screen**: Chrome/Edge → menu → *Install app* (or the in-app *Install app* card); iOS Safari → Share → *Add to Home Screen*.
+- Camera access requires HTTPS — GitHub Pages and `localhost` qualify. For local development run `npm run serve` and open `http://localhost:8080`.
+
+### 2. Android app (APK)
+Download the latest `DocumentScanner-v*.apk` from [Releases](https://github.com/AI-ZH/Document-Scanner/releases) and install it (allow "install unknown apps" for your browser/file manager).
+- Requirements: Android 10+ (API 29).
+- The APK (~11 MB) bundles the entire web app, OCR engine and language data; **no INTERNET permission**.
+- Source: [`android/`](android/) — a minimal Java Activity + WebView that serves `assets/www` from `https://appassets.androidplatform.net` via `shouldInterceptRequest`, forwards camera permission to `getUserMedia`, handles file picking / system capture, exposes a chunked save/share bridge, and routes the hardware Back button to the web app.
+
+### 3. Build from source
+```bash
+git clone https://github.com/AI-ZH/Document-Scanner.git
+cd Document-Scanner
+
+# Web (zero build step — any static server works)
+npm run serve                      # http://localhost:8080
+npm run sw                         # regenerate web/sw.js after changing web/
+
+# Android APK
+cd android
+gradle assembleDebug               # → app/build/outputs/apk/debug/app-debug.apk
+# optional signed release build:
+gradle assembleRelease -PDS_KEYSTORE=keystore/release.jks -PDS_KEY_ALIAS=documentscanner \
+  -PDS_STORE_PASSWORD=*** -PDS_KEY_PASSWORD=***
+```
+Gradle copies `web/` into `android/app/src/main/assets/www` automatically before every build.
+
+---
+
+## Testing
+
+```bash
+npm test                           # 17 Node unit tests: CV pipeline (detect, warp, deskew, filters, archival), PDF writer, ZIP
+npm run e2e                        # Playwright E2E in headless Chromium (see below)
+```
+- **Unit tests** (`tests/cv.test.mjs`, `tests/pdf.test.mjs`) run the real pipeline on synthetic fixtures (`tests/fixtures/`, generated by `tools/make_samples.py`) and check corner accuracy, skew correction, archival output size, and PDF structure/ZIP CRCs.
+- **PDF verification** — `tools/verify_pdf.py` opens exported PDFs with two independent parsers (PyMuPDF + pypdf) and asserts page count, image layer and that Chinese + English search terms are found with coordinates.
+- **E2E** (`tests/e2e/run_e2e.py`) drives the real app in a 390×844 mobile viewport: imports photos → verifies auto-detection against ground truth → switches to Archival and checks 3508 px / 300 DPI → drags a corner with the loupe and applies → exports an OCR double-layer PDF (Chinese + English terms searched with PyMuPDF) → exports a ZIP of images → switches UI to Chinese → opens settings → scans through a fake camera video device (shutter, Done, multi-page doc). Screenshots in `docs/screenshots/` are produced by this run.
+
+---
+
+## Project structure
+
+```
+web/                        The PWA (deployed to GitHub Pages)
+  index.html  manifest.webmanifest  sw.js (generated)
+  css/app.css               Mobile-first styles, light/dark themes
+  js/app.js                 Router + views (home, scanner, editor, crop, export sheet…)
+  js/core/                  i18n (zh/en), IndexedDB store, browser↔pipeline glue, utils
+  js/cv/                    Pure-JS CV: detect, geometry (warp/trim), deskew, enhance, pipeline
+  js/ui/                    CameraScanner, CropEditor, icons, sheets/dialogs/toasts
+  js/export/                PdfBuilder, ZipWriter, tesseract.js wrapper, exporter, save/share
+  vendor/                   tesseract.js + core + tessdata_fast (eng, chi_sim) — offline OCR
+  icons/                    App icons (generated by tools/make_icons.py)
+android/                    WebView shell (Java), adaptive icons, Gradle build, APK output
+tests/                      Node unit tests, fixtures, E2E script (tests/e2e/run_e2e.py)
+tools/                      make_samples.py, make_icons.py, build-sw.mjs, fetch-vendor.mjs,
+                            cv_harness.mjs, verify_pdf.py
+docs/screenshots/           Screenshots used in this README
+.github/workflows/          CI, Deploy PWA to Pages, Build Android APK
+```
+
+## Roadmap / ideas
+- [ ] Batch OCR for very large documents with resumable progress
+- [ ] Export to PDF/A-2b metadata profile
+- [ ] Optional PIN-locked vault for sensitive scans
+- [ ] iOS share-extension wrapper (Capacitor) reusing `web/`
+
+## Credits & licenses
+- [tesseract.js](https://github.com/naptha/tesseract.js) and [tesseract.js-core](https://github.com/naptha/tesseract.js-core) — Apache-2.0
+- [tessdata_fast](https://github.com/tesseract-ocr/tessdata_fast) language models — Apache-2.0
+- Built-in PDF CJK font reference: `STSong-Light` (standard Adobe CID font, not embedded)
+- Document Scanner code — [MIT](LICENSE) © 2026 AI-ZH (ZiHao Wu)

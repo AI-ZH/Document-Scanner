@@ -1,0 +1,1164 @@
+/**
+ * Document Scanner — application shell & views.
+ * Routes: #/ (home) · #/scan (camera) · #/doc/<id> (editor) · #/doc/<id>/crop/<i>
+ */
+import { t, setLang, getLang, resolveLang, filterName, filterDesc } from './core/i18n.js';
+import { store } from './core/store.js';
+import {
+  uid, fmtBytes, formatDateTime, defaultDocTitle, sanitizeFilename, escapeHtml, decodeImage, nextFrame,
+} from './core/util.js';
+import { FILTERS, fullQuad } from './cv/pipeline.js';
+import { createPageFromPhoto, detectPageCorners, processStoredPage, drawToCanvas } from './core/processor.js';
+import { icon, FILTER_ICONS } from './ui/icons.js';
+import { toast, openSheet, confirmDialog, promptDialog } from './ui/dom.js';
+import { CameraScanner } from './ui/camera.js';
+import { CropEditor } from './ui/crop-editor.js';
+import { saveFile, shareFile, canShare, androidBridge } from './export/files.js';
+import { exportPdf, exportImages } from './export/exporter.js';
+
+/* ------------------------------------------------------------------ state */
+
+const APP_VERSION = '1.0.0';
+const LS_SETTINGS = 'ds.settings';
+const STAGE_TEXT = {
+  warp: 'stageWarp', trim: 'stageTrim', enhance: 'stageEnhance',
+  deskew: 'stageDeskew', binarize: 'stageBinarize', scale: 'stageScale',
+};
+
+const state = {
+  view: 'home',
+  settings: { lang: 'auto', defaultFilter: 'auto' },
+  docs: [],
+  doc: null,
+  pageIndex: 0,
+  scanCtx: null,       // { docId, fromEditor } while scanning
+  scanDoc: null,       // working document during a scan session
+  camera: null,
+  crop: null,
+  cropSrcCanvas: null,
+  previewUrl: null,
+  busy: false,
+  routeSeq: 0,
+};
+let deferredPrompt = null;
+
+/* ---------------------------------------------------------------- helpers */
+
+const appRoot = () => document.getElementById('app');
+
+function loadSettings() {
+  try {
+    const raw = localStorage.getItem(LS_SETTINGS);
+    if (raw) {
+      const s = JSON.parse(raw);
+      if (s && typeof s === 'object') Object.assign(state.settings, s);
+    }
+  } catch { /* ignore */ }
+  if (!['auto', 'zh', 'en'].includes(state.settings.lang)) state.settings.lang = 'auto';
+  if (!FILTERS.includes(state.settings.defaultFilter)) state.settings.defaultFilter = 'auto';
+}
+function saveSettings() {
+  try { localStorage.setItem(LS_SETTINGS, JSON.stringify(state.settings)); } catch { /* ignore */ }
+}
+function applyLanguage() {
+  setLang(resolveLang(state.settings.lang));
+  document.title = t('appName');
+}
+
+function showBusy(text = '') {
+  const el = document.getElementById('busy-root');
+  if (!el) return;
+  el.hidden = false;
+  el.querySelector('.busy-text').textContent = text || t('loading');
+}
+function setBusyText(text) {
+  const el = document.getElementById('busy-root');
+  if (el) el.querySelector('.busy-text').textContent = text;
+}
+function hideBusy() {
+  const el = document.getElementById('busy-root');
+  if (el) el.hidden = true;
+}
+
+function newDoc() {
+  const ts = Date.now();
+  return { id: uid('doc'), title: defaultDocTitle(ts), createdAt: ts, updatedAt: ts, pages: [], cover: '' };
+}
+
+function syncDocCover(doc) {
+  if (doc && doc.pages && doc.pages.length) doc.cover = doc.pages[0].thumb || '';
+}
+
+async function makeThumbFromBlob(blob, maxSize = 148) {
+  try {
+    const bmp = await decodeImage(blob);
+    const w = bmp.width || bmp.naturalWidth, h = bmp.height || bmp.naturalHeight;
+    const k = Math.min(1, maxSize / Math.max(w, h));
+    const c = document.createElement('canvas');
+    c.width = Math.max(1, Math.round(w * k));
+    c.height = Math.max(1, Math.round(h * k));
+    const ctx = c.getContext('2d');
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(bmp, 0, 0, c.width, c.height);
+    if (bmp.close) bmp.close();
+    const url = c.toDataURL('image/jpeg', 0.7);
+    c.width = 0; c.height = 0;
+    return url;
+  } catch {
+    return '';
+  }
+}
+
+/** Decode a photo, store the original, detect corners and append a page to doc. */
+async function addPhotoToDoc(doc, blob) {
+  const page = await createPageFromPhoto(blob, {
+    filter: state.settings.defaultFilter || 'auto',
+    autoDeskew: true,
+    trimBorder: true,
+  });
+  const origBlob = page._sourceBlob;
+  delete page._sourceBlob;
+  await store.putBlob(store.blobKey(doc.id, page.id, 'orig'), origBlob);
+  try {
+    const det = await detectPageCorners(page, origBlob);
+    if (det && det.confidence > 0.3 && det.source && det.source !== 'full') {
+      page.corners = det.quad;
+      page.detected = true;
+    }
+  } catch (e) { console.warn('[detect]', e); }
+  page.thumb = await makeThumbFromBlob(origBlob);
+  doc.pages.push(page);
+  if (doc.pages.length === 1) doc.cover = page.thumb;
+  await store.putDoc(doc);
+  return page;
+}
+
+/* ---------------------------------------------------------------- routing */
+
+function parseHash() {
+  const h = location.hash.replace(/^#\/?/, '');
+  const parts = h.split('/').filter(Boolean).map((s) => { try { return decodeURIComponent(s); } catch { return s; } });
+  if (parts[0] === 'scan') return { name: 'scan' };
+  if (parts[0] === 'doc' && parts[1]) {
+    if (parts[2] === 'crop' && parts[3] !== undefined) {
+      return { name: 'crop', docId: parts[1], index: Math.max(0, parseInt(parts[3], 10) || 0) };
+    }
+    return { name: 'editor', docId: parts[1] };
+  }
+  return { name: 'home' };
+}
+
+function cleanupView() {
+  if (state.camera) { try { state.camera.destroy(); } catch { /* ignore */ } state.camera = null; }
+  if (state.crop) { try { state.crop.destroy(); } catch { /* ignore */ } state.crop = null; }
+  state.cropSrcCanvas = null;
+  if (state.previewUrl) { try { URL.revokeObjectURL(state.previewUrl); } catch { /* ignore */ } state.previewUrl = null; }
+}
+
+async function handleRoute() {
+  const seq = ++state.routeSeq;
+  const route = parseHash();
+  cleanupView();
+  state.busy = false;
+  if (route.name === 'home') {
+    state.view = 'home'; state.crop = null;
+    await renderHome(seq);
+  } else if (route.name === 'scan') {
+    state.view = 'scan';
+    await renderScan(seq);
+  } else if (route.name === 'editor') {
+    state.view = 'editor';
+    await renderEditorRoute(route.docId, seq);
+  } else if (route.name === 'crop') {
+    state.view = 'crop';
+    await renderCropRoute(route.docId, route.index, seq);
+  }
+}
+
+/** Replace the current history entry with the editor and render it. */
+function replaceRouteToEditor(docId) {
+  const hash = `#/doc/${encodeURIComponent(docId)}`;
+  try { history.replaceState(null, '', hash); } catch { location.hash = hash; return; }
+  handleRoute();
+}
+function navTo(hash) { if (location.hash === hash) handleRoute(); else location.hash = hash; }
+function goHome() { state.pageIndex = 0; navTo('#/'); }
+
+/* ------------------------------------------------------------------- home */
+
+function homeHtml(docs) {
+  const lang = getLang();
+  const showInstall = !isStandalone() && (deferredPrompt || isIOS());
+  const items = docs.map((d) => {
+    const n = d.pages.length;
+    const cover = d.cover || (d.pages[0] && d.pages[0].thumb) || '';
+    return `
+      <div class="doc-item" data-id="${escapeHtml(d.id)}">
+        <button class="doc-open" data-act="doc-open" data-id="${escapeHtml(d.id)}">
+          <span class="doc-cover">${cover ? `<img src="${cover}" alt="">` : icon('fileText', 26)}</span>
+          <span class="doc-info">
+            <span class="doc-name">${escapeHtml(d.title || t('editorTitleDefault'))}</span>
+            <span class="doc-sub">${escapeHtml(t('pageCount', { n }))} · ${escapeHtml(formatDateTime(d.updatedAt || d.createdAt || Date.now(), lang))}</span>
+          </span>
+          <span class="doc-chev">${icon('chevronRight', 20)}</span>
+        </button>
+        <button class="icon-btn doc-del" data-act="doc-del" data-id="${escapeHtml(d.id)}" aria-label="${escapeHtml(t('delete'))}">${icon('trash', 19)}</button>
+      </div>`;
+  }).join('');
+
+  return `
+    <section class="view view-home">
+      <header class="home-top">
+        <div class="brand">
+          <div class="brand-logo">${icon('scanLine', 26)}</div>
+          <div class="brand-text">
+            <h1>${escapeHtml(t('appName'))}</h1>
+            <p>${escapeHtml(t('tagline'))}</p>
+          </div>
+        </div>
+        <div class="home-top-actions">
+          <button class="icon-btn" data-act="home-lang" aria-label="${escapeHtml(t('language'))}" title="${escapeHtml(t('language'))}">${icon('globe', 22)}</button>
+          <button class="icon-btn" data-act="home-settings" aria-label="${escapeHtml(t('settings'))}" title="${escapeHtml(t('settings'))}">${icon('settings', 22)}</button>
+        </div>
+      </header>
+      <main class="home-main">
+        <section class="hero-card">
+          <div class="hero-glow" aria-hidden="true"></div>
+          <div class="hero-ic">${icon('scanLine', 34)}</div>
+          <h2>${escapeHtml(t('homeScanTitle'))}</h2>
+          <p>${escapeHtml(t('homeScanSub'))}</p>
+          <div class="hero-actions">
+            <button class="btn btn-primary btn-lg btn-block" data-act="home-scan">${icon('camera', 22)}<span>${escapeHtml(t('startScan'))}</span></button>
+            <button class="btn btn-secondary btn-lg btn-block" data-act="home-import">${icon('image', 22)}<span>${escapeHtml(t('importImages'))}</span></button>
+          </div>
+        </section>
+
+        <section class="recent">
+          <div class="section-head">
+            <h3>${escapeHtml(t('recent'))}</h3>
+            ${docs.length ? `<span class="section-count">${docs.length}</span>` : ''}
+          </div>
+          ${docs.length ? `<div class="doc-list">${items}</div>` : `
+          <div class="empty-state">
+            <div class="empty-ic">${icon('folder', 34)}</div>
+            <p class="empty-title">${escapeHtml(t('recentEmpty'))}</p>
+            <p class="empty-sub">${escapeHtml(t('recentEmptySub'))}</p>
+          </div>`}
+        </section>
+
+        ${showInstall ? `
+        <section class="install-card">
+          <div class="install-ic">${icon('download', 22)}</div>
+          <div class="install-text"><b>${escapeHtml(t('installApp'))}</b><small>${escapeHtml(t('installHint'))}</small></div>
+          <button class="btn btn-primary btn-sm" data-act="home-install">${escapeHtml(t('installApp'))}</button>
+        </section>` : ''}
+
+        <p class="offline-note">${icon('shield', 15)}<span>${escapeHtml(t('offlineBadge'))}</span></p>
+      </main>
+    </section>`;
+}
+
+async function renderHome(seq = state.routeSeq) {
+  let docs = [];
+  try { docs = await store.listDocs(); } catch (e) { console.warn('[home] listDocs', e); }
+  if (seq !== state.routeSeq) return;
+  state.docs = docs;
+  appRoot().innerHTML = homeHtml(docs);
+}
+
+/* ------------------------------------------------------------ import flow */
+
+/** Import image files into an existing doc (or a new one). Returns the doc or null. */
+async function importFiles(doc, files) {
+  let target = doc;
+  if (!target) target = newDoc();
+  let added = 0;
+  showBusy(t('loading'));
+  for (let i = 0; i < files.length; i++) {
+    setBusyText(t('importing', { i: i + 1, n: files.length }));
+    await nextFrame();
+    try {
+      await addPhotoToDoc(target, files[i]);
+      added++;
+    } catch (e) { console.warn('[import] failed', e); }
+  }
+  hideBusy();
+  if (!added) {
+    if (!doc) { /* nothing stored for a brand new doc */ }
+    toast(t('errDecode'));
+    return null;
+  }
+  return target;
+}
+
+/* ----------------------------------------------------------------- camera */
+
+async function renderScan(seq = state.routeSeq) {
+  const root = appRoot();
+  root.innerHTML = `<div class="camera-host"><section class="view view-camera"><div class="view-loading"><span class="spinner"></span></div></section></div>`;
+  let doc = null;
+  if (state.scanCtx && state.scanCtx.docId) {
+    try { doc = await store.getDoc(state.scanCtx.docId); } catch { doc = null; }
+  }
+  if (seq !== state.routeSeq) return;
+  if (!doc) doc = newDoc();
+  state.scanDoc = doc;
+  const host = root.querySelector('.camera-host');
+
+  const finish = (viaDone) => {
+    const d = state.scanDoc;
+    state.scanCtx = null;
+    state.scanDoc = null;
+    if (d && d.pages.length > 0) {
+      replaceRouteToEditor(d.id);
+    } else {
+      if (viaDone) toast(t('camNoPages'));
+      goHome();
+    }
+  };
+
+  const scanner = new CameraScanner(host, {
+    onCapture: async (blob) => {
+      const d = state.scanDoc;
+      try {
+        const page = await addPhotoToDoc(d, blob);
+        scanner.updateCount(d.pages.length, page.thumb);
+      } catch (e) {
+        console.warn('[scan] capture failed', e);
+        toast(t('errDecode'));
+      }
+    },
+    onClose: () => finish(false),
+    onDone: () => finish(true),
+  });
+  state.camera = scanner;
+  scanner.updateCount(doc.pages.length, doc.pages.length ? doc.pages[doc.pages.length - 1].thumb : '');
+  await scanner.start();
+}
+
+/* ----------------------------------------------------------------- editor */
+
+function isArchival(f) { return f === 'archival' || f === 'archival_bw'; }
+
+function editorHtml(doc, idx) {
+  const page = doc.pages[idx];
+  const n = doc.pages.length;
+  const thumbs = doc.pages.map((p, i) => `
+    <button class="thumb ${i === idx ? 'on' : ''}" data-act="editor-select" data-index="${i}">
+      <img src="${p.thumb || ''}" alt="">
+      <span class="thumb-num">${i + 1}</span>
+    </button>`).join('');
+  const filters = FILTERS.map((f) => `
+    <button class="filter-chip ${f === page.filter ? 'on' : ''}" data-act="editor-filter" data-filter="${f}" role="tab" aria-selected="${f === page.filter}">
+      ${icon(FILTER_ICONS[f] || 'sparkles', 16)}<span>${escapeHtml(filterName(f))}</span>
+    </button>`).join('');
+  const deskewOn = page.autoDeskew !== false;
+  const borderOn = page.trimBorder !== false;
+  return `
+    <section class="view view-editor">
+      <header class="topbar">
+        <button class="icon-btn" data-act="editor-back" aria-label="${escapeHtml(t('back'))}">${icon('chevronLeft', 24)}</button>
+        <button class="doc-title" data-act="editor-rename" title="${escapeHtml(t('rename'))}">
+          <span class="doc-title-text">${escapeHtml(doc.title || t('editorTitleDefault'))}</span>${icon('edit', 14)}
+        </button>
+        <button class="btn btn-primary btn-sm" data-act="editor-export">${icon('download', 16)}<span>${escapeHtml(t('editorExport'))}</span></button>
+      </header>
+      <div class="editor-body">
+        <div class="editor-meta">
+          <span class="pill">${escapeHtml(t('editorPages', { i: idx + 1, n }))}</span>
+          ${page.outW ? `<span class="meta-text">${escapeHtml(t('dpiLabel', { w: page.outW, h: page.outH, dpi: Math.round(page.dpi || 0) }))}</span>` : ''}
+          ${isArchival(page.filter) ? `<span class="meta-tag">${icon('archive', 12)}${escapeHtml(t('filterArchivalTag'))}</span>` : ''}
+        </div>
+        <div class="preview-wrap">
+          <img class="preview-img" alt="" draggable="false">
+          <div class="preview-busy" hidden><span class="spinner"></span><span class="preview-busy-text">${escapeHtml(t('loading'))}</span></div>
+        </div>
+        <div class="filter-strip" role="tablist">${filters}</div>
+        <p class="filter-desc">${escapeHtml(filterDesc(page.filter))}</p>
+        <div class="action-row">
+          <button class="act-chip" data-act="editor-crop">${icon('crop', 18)}<span>${escapeHtml(t('editorAdjust'))}</span></button>
+          <button class="act-chip" data-act="editor-rotate">${icon('rotateCw', 18)}<span>${escapeHtml(t('editorRotate'))}</span></button>
+          <button class="act-chip toggle ${deskewOn ? 'on' : ''}" data-act="editor-deskew" aria-pressed="${deskewOn}">${icon('scanLine', 18)}<span>${escapeHtml(t('editorDeskew'))}</span></button>
+          <button class="act-chip toggle ${borderOn ? 'on' : ''}" data-act="editor-border" aria-pressed="${borderOn}">${icon('layers', 18)}<span>${escapeHtml(t('editorBorder'))}</span></button>
+          <button class="act-chip danger" data-act="editor-delete">${icon('trash', 18)}<span>${escapeHtml(t('editorDeletePage'))}</span></button>
+        </div>
+      </div>
+      <footer class="thumbs-bar">
+        <div class="thumbs-scroll">
+          ${thumbs}
+          <button class="thumb thumb-add" data-act="editor-add" aria-label="${escapeHtml(t('editorAddPage'))}">${icon('plus', 22)}</button>
+        </div>
+      </footer>
+    </section>`;
+}
+
+function setEditorBusy(show, text) {
+  const el = document.querySelector('#app .preview-busy');
+  if (!el) return;
+  el.hidden = !show;
+  if (text) { const tEl = el.querySelector('.preview-busy-text'); if (tEl) tEl.textContent = text; }
+}
+function setEditorBusyText(text) {
+  const el = document.querySelector('#app .preview-busy-text');
+  if (el) el.textContent = text;
+}
+
+async function setPreview(doc, page) {
+  const img = document.querySelector('#app .preview-img');
+  if (!img) return;
+  let blob = null;
+  try { blob = await store.getBlob(store.blobKey(doc.id, page.id, 'proc')); } catch { blob = null; }
+  if (!blob) return;
+  if (state.previewUrl) { try { URL.revokeObjectURL(state.previewUrl); } catch { /* ignore */ } }
+  state.previewUrl = URL.createObjectURL(blob);
+  const cur = document.querySelector('#app .preview-img');
+  if (cur && state.doc === doc && doc.pages[state.pageIndex] === page) cur.src = state.previewUrl;
+}
+
+function refreshEditor() {
+  const doc = state.doc;
+  if (!doc || !doc.pages.length) return;
+  state.pageIndex = Math.max(0, Math.min(doc.pages.length - 1, state.pageIndex));
+  appRoot().innerHTML = editorHtml(doc, state.pageIndex);
+  setPreview(doc, doc.pages[state.pageIndex]);
+}
+
+async function processPending(doc) {
+  const pending = doc.pages.filter((p) => !p.processedAt || !p.outW);
+  if (!pending.length) return false;
+  setEditorBusy(true, t('editorProcessingPages', { i: 1, n: pending.length }));
+  await nextFrame();
+  for (let k = 0; k < pending.length; k++) {
+    if (state.doc !== doc || state.view !== 'editor') return true;
+    setEditorBusyText(t('editorProcessingPages', { i: k + 1, n: pending.length }));
+    await nextFrame();
+    try {
+      await processStoredPage(doc, pending[k]);
+    } catch (e) {
+      console.warn('[process]', e);
+      toast(t('errProcessing', { msg: (e && e.message) || String(e) }));
+    }
+    syncDocCover(doc);
+    try { await store.putDoc(doc); } catch (e) { console.warn('[save]', e); }
+  }
+  return true;
+}
+
+async function renderEditorRoute(docId, seq = state.routeSeq) {
+  const root = appRoot();
+  root.innerHTML = `<div class="view-loading"><span class="spinner"></span></div>`;
+  let doc = null;
+  try { doc = await store.getDoc(docId); } catch (e) { console.warn(e); }
+  if (seq !== state.routeSeq) return;
+  if (!doc || !doc.pages.length) { goHome(); return; }
+  state.doc = doc;
+  state.pageIndex = Math.max(0, Math.min(doc.pages.length - 1, state.pageIndex));
+  refreshEditor();
+  const processed = await processPending(doc);
+  if (seq !== state.routeSeq) return;
+  if (processed) { setEditorBusy(false); refreshEditor(); }
+}
+
+async function reprocessCurrent() {
+  const doc = state.doc;
+  if (!doc) return;
+  const page = doc.pages[state.pageIndex];
+  if (!page) return;
+  state.busy = true;
+  setEditorBusy(true, t('loading'));
+  await nextFrame();
+  try {
+    await processStoredPage(doc, page, {
+      onStage: (stage) => { if (STAGE_TEXT[stage]) setEditorBusyText(t(STAGE_TEXT[stage])); },
+    });
+    syncDocCover(doc);
+    await store.putDoc(doc);
+  } catch (e) {
+    console.warn('[reprocess]', e);
+    toast(t('errProcessing', { msg: (e && e.message) || String(e) }));
+  }
+  state.busy = false;
+  if (state.view === 'editor' && state.doc === doc) refreshEditor();
+}
+
+async function deleteCurrentPage() {
+  const doc = state.doc;
+  if (!doc) return;
+  const page = doc.pages[state.pageIndex];
+  if (!page) return;
+  const body = t('editorDeleteConfirm') + (doc.pages.length === 1 ? ' ' + t('editorDeleteLast') : '');
+  const ok = await confirmDialog({
+    title: `${t('editorDeletePage')}?`, body, confirmLabel: t('delete'), cancelLabel: t('cancel'), danger: true,
+  });
+  if (!ok) return;
+  doc.pages.splice(state.pageIndex, 1);
+  try { await store.deleteBlobsByPrefix(`${doc.id}:${page.id}:`); } catch (e) { console.warn(e); }
+  if (!doc.pages.length) {
+    try { await store.deleteDoc(doc.id); } catch (e) { console.warn(e); }
+    state.doc = null;
+    goHome();
+    return;
+  }
+  doc.cover = doc.pages[0].thumb || '';
+  state.pageIndex = Math.min(state.pageIndex, doc.pages.length - 1);
+  try { await store.putDoc(doc); } catch (e) { console.warn(e); }
+  refreshEditor();
+}
+
+function openAddPageSheet() {
+  if (!state.doc) return;
+  openSheet({
+    title: t('editorAddPage'),
+    html: `
+      <div class="option-list">
+        <button class="option-row" data-opt="scan">
+          <span class="option-ic">${icon('camera', 22)}</span>
+          <span class="option-text"><b>${escapeHtml(t('editorAddScan'))}</b><small>${escapeHtml(t('homeScanSub'))}</small></span>
+          ${icon('chevronRight', 20, 'muted')}
+        </button>
+        <button class="option-row" data-opt="import">
+          <span class="option-ic">${icon('image', 22)}</span>
+          <span class="option-text"><b>${escapeHtml(t('editorAddImport'))}</b><small>${escapeHtml(t('importImages'))}</small></span>
+          ${icon('chevronRight', 20, 'muted')}
+        </button>
+      </div>`,
+    mount: (sheetEl, close) => {
+      sheetEl.querySelector('[data-opt=scan]').addEventListener('click', () => {
+        close();
+        if (!state.doc) return;
+        state.scanCtx = { docId: state.doc.id, fromEditor: true };
+        navTo('#/scan');
+      });
+      sheetEl.querySelector('[data-opt=import]').addEventListener('click', async () => {
+        close();
+        const files = await pickImages(true);
+        if (!files.length || !state.doc) return;
+        const doc = state.doc;
+        const before = doc.pages.length;
+        const res = await importFiles(doc, files);
+        if (!res || state.doc !== doc) return;
+        state.pageIndex = Math.min(before, doc.pages.length - 1);
+        refreshEditor();
+        const processed = await processPending(doc);
+        if (processed && state.doc === doc && state.view === 'editor') { setEditorBusy(false); refreshEditor(); }
+      });
+    },
+  });
+}
+
+/* ------------------------------------------------------------------- crop */
+
+async function renderCropRoute(docId, index, seq = state.routeSeq) {
+  const root = appRoot();
+  root.innerHTML = `<div class="view-loading"><span class="spinner"></span></div>`;
+  let doc = null;
+  try { doc = await store.getDoc(docId); } catch { doc = null; }
+  if (seq !== state.routeSeq) return;
+  if (!doc || !doc.pages[index]) { goHome(); return; }
+  state.doc = doc;
+  state.pageIndex = index;
+  const page = doc.pages[index];
+  let canvas = null;
+  try {
+    const orig = await store.getBlob(store.blobKey(doc.id, page.id, 'orig'));
+    if (!orig) throw new Error('missing original');
+    const bmp = await decodeImage(orig);
+    canvas = drawToCanvas(bmp, page.srcW, page.srcH, 0);
+    if (bmp.close) bmp.close();
+  } catch (e) {
+    console.warn('[crop] load failed', e);
+    if (seq === state.routeSeq) { location.replace(`#/doc/${encodeURIComponent(docId)}`); }
+    return;
+  }
+  if (seq !== state.routeSeq) { canvas.width = 0; canvas.height = 0; return; }
+  state.cropSrcCanvas = canvas;
+  root.innerHTML = `<div class="camera-host crop-host"></div>`;
+  const host = root.querySelector('.crop-host');
+  const leave = () => {
+    if (history.state && history.state.fromEditor) history.back();
+    else { location.replace(`#/doc/${encodeURIComponent(docId)}`); }
+  };
+  state.crop = new CropEditor(host, {
+    sourceCanvas: canvas,
+    corners: page.corners && page.corners.length === 4 ? page.corners : fullQuad(page.srcW, page.srcH),
+    autoDetected: !!page.detected,
+    onCancel: () => leave(),
+    onApply: async (corners) => {
+      page.corners = corners.map((p) => ({ x: Math.round(p.x), y: Math.round(p.y) }));
+      page.detected = true;
+      try { await store.putDoc(doc); } catch (e) { console.warn(e); }
+      await nextFrame();
+      try {
+        await processStoredPage(doc, page);
+        syncDocCover(doc);
+        await store.putDoc(doc);
+      } catch (e) {
+        console.warn('[crop apply]', e);
+        toast(t('errProcessing', { msg: (e && e.message) || String(e) }));
+      }
+      if (state.crop) state.crop.busy = false;
+      leave();
+    },
+  });
+}
+
+/* ----------------------------------------------------------- export sheet */
+
+function exportSheetHtml(doc, base) {
+  return `
+    <div id="exp-form">
+      <div class="seg seg-lg" id="exp-tabs" role="tablist">
+        <button class="seg-btn on" data-val="pdf">${icon('fileText', 16)}<span>${escapeHtml(t('exportPdf'))}</span></button>
+        <button class="seg-btn" data-val="images">${icon('image', 16)}<span>${escapeHtml(t('exportImages'))}</span></button>
+      </div>
+      <div class="exp-pane" data-pane="pdf">
+        <label class="switch-row">
+          <span class="switch-text"><b>${escapeHtml(t('exportOcrToggle'))}</b><small>${escapeHtml(t('exportOcrSub'))}</small></span>
+          <input type="checkbox" class="switch" id="exp-ocr" checked>
+        </label>
+        <div class="field" id="exp-ocr-lang-field">
+          <label class="field-label" for="exp-ocr-lang">${escapeHtml(t('exportOcrLang'))}</label>
+          <select class="select" id="exp-ocr-lang">
+            <option value="both">${escapeHtml(t('ocrLangBoth'))}</option>
+            <option value="en">${escapeHtml(t('ocrLangEn'))}</option>
+            <option value="zh">${escapeHtml(t('ocrLangZh'))}</option>
+          </select>
+        </div>
+        <div class="field">
+          <span class="field-label">${escapeHtml(t('exportPageSize'))}</span>
+          <div class="seg seg-sm" id="exp-size">
+            <button class="seg-btn on" data-val="fit">${escapeHtml(t('sizeFit'))}</button>
+            <button class="seg-btn" data-val="a4">A4</button>
+            <button class="seg-btn" data-val="letter">Letter</button>
+          </div>
+        </div>
+        <div class="field">
+          <span class="field-label">${escapeHtml(t('exportQuality'))}</span>
+          <div class="seg seg-sm" id="exp-quality">
+            <button class="seg-btn" data-val="std">${escapeHtml(t('qualityStd'))}</button>
+            <button class="seg-btn on" data-val="high">${escapeHtml(t('qualityHigh'))}</button>
+          </div>
+        </div>
+        <p class="hint" id="exp-ocr-note">${escapeHtml(t('exportOcrNote'))}</p>
+      </div>
+      <div class="exp-pane" data-pane="images" hidden>
+        <div class="field">
+          <span class="field-label">${escapeHtml(t('exportImageFormat'))}</span>
+          <div class="seg seg-sm" id="exp-format">
+            <button class="seg-btn on" data-val="jpeg">JPG</button>
+            <button class="seg-btn" data-val="png">PNG</button>
+          </div>
+        </div>
+        <div class="field">
+          <span class="field-label">${escapeHtml(t('exportScope'))}</span>
+          <div class="seg seg-sm" id="exp-scope">
+            <button class="seg-btn ${doc.pages.length > 1 ? 'on' : ''}" data-val="all">${escapeHtml(t('scopeAll'))}</button>
+            <button class="seg-btn ${doc.pages.length > 1 ? '' : 'on'}" data-val="current">${escapeHtml(t('scopeCurrent'))}</button>
+          </div>
+        </div>
+        <div class="field">
+          <span class="field-label">${escapeHtml(t('exportQuality'))}</span>
+          <div class="seg seg-sm" id="exp-img-quality">
+            <button class="seg-btn" data-val="std">${escapeHtml(t('qualityStd'))}</button>
+            <button class="seg-btn on" data-val="high">${escapeHtml(t('qualityHigh'))}</button>
+          </div>
+        </div>
+      </div>
+      <div class="field">
+        <label class="field-label" for="exp-name">${escapeHtml(t('exportFilename'))}</label>
+        <input class="input" id="exp-name" type="text" maxlength="80" value="${escapeHtml(base)}" autocomplete="off">
+      </div>
+      <button class="btn btn-primary btn-lg btn-block" id="exp-go">${icon('download', 20)}<span>${escapeHtml(t('exportBtnPdf'))}</span></button>
+    </div>
+    <div class="exp-progress" id="exp-progress" hidden>
+      <div class="progress"><div class="progress-bar" id="exp-bar"></div></div>
+      <p class="exp-progress-text" id="exp-progress-text"></p>
+    </div>
+    <div class="exp-result" id="exp-result" hidden>
+      <div class="exp-done-ic">${icon('checkCircle', 46)}</div>
+      <h3 class="exp-done-title">${escapeHtml(t('exportDone'))}</h3>
+      <p class="exp-done-sub" id="exp-done-sub"></p>
+      <div class="exp-result-actions">
+        <button class="btn btn-primary btn-lg btn-block" id="exp-save">${icon('download', 20)}<span>${escapeHtml(t('save'))}</span></button>
+        <button class="btn btn-secondary btn-lg btn-block" id="exp-share" hidden>${icon('share', 20)}<span>${escapeHtml(t('exportShare'))}</span></button>
+        <button class="btn btn-ghost btn-block" id="exp-again">${escapeHtml(t('exportNew'))}</button>
+      </div>
+    </div>`;
+}
+
+function openExportSheet() {
+  const doc = state.doc;
+  if (!doc || !doc.pages.length) return;
+  const base = sanitizeFilename(doc.title || 'scan', 'scan');
+  let tab = 'pdf';
+  let working = false;
+  let result = null;
+
+  openSheet({
+    title: t('exportTitle'),
+    className: 'sheet-export',
+    html: exportSheetHtml(doc, base),
+    mount: (sheetEl) => {
+      const $ = (s) => sheetEl.querySelector(s);
+      const segVal = (id) => { const b = $(`#${id} .seg-btn.on`); return b ? b.dataset.val : null; };
+      const setupSeg = (id) => {
+        const c = $(`#${id}`);
+        if (!c) return;
+        c.addEventListener('click', (e) => {
+          const b = e.target.closest('.seg-btn');
+          if (!b || working) return;
+          c.querySelectorAll('.seg-btn').forEach((x) => x.classList.toggle('on', x === b));
+        });
+      };
+      ['exp-size', 'exp-quality', 'exp-format', 'exp-scope', 'exp-img-quality'].forEach(setupSeg);
+      const tabs = $('#exp-tabs');
+      tabs.addEventListener('click', (e) => {
+        const b = e.target.closest('.seg-btn');
+        if (!b || working) return;
+        tabs.querySelectorAll('.seg-btn').forEach((x) => x.classList.toggle('on', x === b));
+        tab = b.dataset.val;
+        sheetEl.querySelectorAll('.exp-pane').forEach((p) => { p.hidden = p.dataset.pane !== tab; });
+        $('#exp-go span').textContent = tab === 'pdf' ? t('exportBtnPdf') : t('exportBtnImages');
+        $('#exp-form').hidden = false;
+        $('#exp-result').hidden = true;
+        result = null;
+      });
+      $('#exp-ocr').addEventListener('change', () => {
+        const on = $('#exp-ocr').checked;
+        $('#exp-ocr-lang-field').hidden = !on;
+        $('#exp-ocr-note').hidden = !on;
+      });
+
+      const setBar = (f) => { $('#exp-bar').style.width = `${Math.round(Math.max(0, Math.min(1, f)) * 100)}%`; };
+      const setTxt = (s) => { $('#exp-progress-text').textContent = s; };
+
+      $('#exp-go').addEventListener('click', async () => {
+        if (working) return;
+        working = true;
+        const goBtn = $('#exp-go');
+        goBtn.disabled = true;
+        $('#exp-result').hidden = true;
+        $('#exp-progress').hidden = false;
+        setBar(0);
+        setTxt(t('exporting'));
+        try {
+          const all = doc.pages.map((_, i) => i);
+          let res;
+          if (tab === 'pdf') {
+            const options = {
+              ocr: $('#exp-ocr').checked,
+              ocrLang: $('#exp-ocr-lang').value,
+              pageSize: segVal('exp-size') || 'fit',
+              quality: segVal('exp-quality') || 'high',
+            };
+            res = await exportPdf({
+              doc, pageIndices: all, options,
+              onProgress: (info) => {
+                if (info.type === 'prepare') {
+                  setTxt(t('stepPrepare', { i: info.i, n: info.n }));
+                  setBar((info.i - 1) / info.n);
+                } else if (info.type === 'ocr') {
+                  const p = Math.max(0, Math.min(1, info.progress || 0));
+                  setTxt(t('stepOcr', { i: info.i, n: info.n, p: Math.round(p * 100) }));
+                  setBar((info.i - 1 + p * 0.9) / info.n);
+                } else if (info.type === 'build') {
+                  setTxt(t('stepBuild'));
+                  setBar(0.97);
+                }
+              },
+            });
+          } else {
+            const indices = segVal('exp-scope') === 'current' ? [state.pageIndex] : all;
+            res = await exportImages({
+              doc, pageIndices: indices,
+              options: { format: segVal('exp-format') || 'jpeg', quality: segVal('exp-img-quality') || 'high' },
+              onProgress: (info) => {
+                if (info.type === 'prepare') {
+                  setTxt(t('stepPrepare', { i: info.i, n: info.n }));
+                  setBar((info.i - 1) / info.n);
+                } else if (info.type === 'zip') {
+                  setTxt(t('stepZip'));
+                  setBar(0.95);
+                }
+              },
+            });
+          }
+          // apply the (possibly edited) file name, keeping the real extension
+          const custom = sanitizeFilename($('#exp-name').value, base);
+          const m = res.filename.match(/\.[a-z0-9]+$/i);
+          const ext = m ? m[0] : '';
+          res.filename = `${custom || base}${ext}`;
+          result = res;
+          state.lastExport = res;
+          window.__lastExport = res;
+          setBar(1);
+          $('#exp-progress').hidden = true;
+          $('#exp-form').hidden = true;
+          $('#exp-result').hidden = false;
+          $('#exp-done-sub').textContent = t('exportDoneSub', { pages: res.pages, size: fmtBytes(res.blob.size) });
+          const shareBtn = $('#exp-share');
+          shareBtn.hidden = !canShare();
+        } catch (e) {
+          console.error('[export]', e);
+          $('#exp-progress').hidden = true;
+          toast(t('exportFailed', { msg: (e && e.message) || String(e) }));
+        } finally {
+          working = false;
+          goBtn.disabled = false;
+        }
+      });
+
+      $('#exp-save').addEventListener('click', async () => {
+        if (!result) return;
+        try {
+          await saveFile(result.blob, result.filename);
+          toast(t('exportSavedTo'));
+        } catch (e) {
+          console.warn('[save]', e);
+          toast(t('exportFailed', { msg: (e && e.message) || String(e) }));
+        }
+      });
+
+      $('#exp-share').addEventListener('click', async () => {
+        if (!result) return;
+        try {
+          const r = await shareFile(result.blob, result.filename);
+          if (r && r.via !== 'cancelled') toast(t('shareOpened'));
+        } catch (e) {
+          console.warn('[share]', e);
+          toast(t('exportFailed', { msg: (e && e.message) || String(e) }));
+        }
+      });
+
+      $('#exp-again').addEventListener('click', () => {
+        result = null;
+        $('#exp-result').hidden = true;
+        $('#exp-form').hidden = false;
+        $('#exp-progress').hidden = true;
+      });
+    },
+  });
+}
+
+/* --------------------------------------------------------- settings sheet */
+
+function openSettingsSheet() {
+  openSheet({
+    title: t('settings'),
+    html: `
+      <div class="field">
+        <span class="field-label">${escapeHtml(t('setLanguage'))}</span>
+        <div class="seg seg-sm" id="set-lang">
+          <button class="seg-btn ${state.settings.lang === 'auto' ? 'on' : ''}" data-val="auto">${escapeHtml(t('langAuto'))}</button>
+          <button class="seg-btn ${state.settings.lang === 'zh' ? 'on' : ''}" data-val="zh">${escapeHtml(t('langZh'))}</button>
+          <button class="seg-btn ${state.settings.lang === 'en' ? 'on' : ''}" data-val="en">${escapeHtml(t('langEn'))}</button>
+        </div>
+      </div>
+      <div class="field">
+        <label class="field-label" for="set-filter">${escapeHtml(t('setDefaultFilter'))}</label>
+        <select class="select" id="set-filter">
+          ${FILTERS.map((f) => `<option value="${f}" ${f === state.settings.defaultFilter ? 'selected' : ''}>${escapeHtml(filterName(f))}</option>`).join('')}
+        </select>
+      </div>
+      <div class="field">
+        <span class="field-label">${escapeHtml(t('setStorage'))}</span>
+        <p class="hint" id="set-usage">${escapeHtml(t('loading'))}</p>
+        <button class="btn btn-danger-ghost btn-block" id="set-clear">${icon('trash', 18)}<span>${escapeHtml(t('setClearAll'))}</span></button>
+      </div>
+      <div class="field about">
+        <span class="field-label">${escapeHtml(t('setAbout'))}</span>
+        <p class="hint">${escapeHtml(t('setAboutText'))}</p>
+        <p class="hint version">${escapeHtml(t('appName'))} · v${APP_VERSION}</p>
+      </div>`,
+    mount: (sheetEl, close) => {
+      const $ = (s) => sheetEl.querySelector(s);
+      $('#set-lang').addEventListener('click', (e) => {
+        const b = e.target.closest('.seg-btn');
+        if (!b) return;
+        state.settings.lang = b.dataset.val;
+        saveSettings();
+        applyLanguage();
+        close();
+        setTimeout(() => { handleRoute(); }, 30);
+      });
+      $('#set-filter').addEventListener('change', (e) => {
+        state.settings.defaultFilter = e.target.value;
+        saveSettings();
+      });
+      $('#set-clear').addEventListener('click', async () => {
+        const ok = await confirmDialog({
+          title: t('setClearConfirm'), body: t('setClearBody'), confirmLabel: t('delete'), danger: true,
+        });
+        if (!ok) return;
+        try {
+          const docs = await store.listDocs();
+          for (const d of docs) await store.deleteDoc(d.id);
+        } catch (e) { console.warn(e); }
+        toast(t('cleared'));
+        close();
+        state.doc = null;
+        goHome();
+      });
+      (async () => {
+        const el = $('#set-usage');
+        if (!el) return;
+        try {
+          if (navigator.storage && navigator.storage.estimate) {
+            const est = await navigator.storage.estimate();
+            if (el.isConnected) {
+              el.textContent = t('setStorageUsage', { used: fmtBytes(est.usage || 0), quota: fmtBytes(est.quota || 0) });
+            }
+          } else if (el.isConnected) {
+            el.textContent = '—';
+          }
+        } catch { if (el.isConnected) el.textContent = '—'; }
+      })();
+    },
+  });
+}
+
+/* -------------------------------------------------------------- file input */
+
+let importResolver = null;
+function pickImages(multiple = true) {
+  const input = document.getElementById('global-import');
+  if (!input) return Promise.resolve([]);
+  return new Promise((resolve) => {
+    importResolver = resolve;
+    input.multiple = !!multiple;
+    input.value = '';
+    input.click();
+  });
+}
+
+function bindGlobalInput() {
+  const input = document.getElementById('global-import');
+  if (!input) return;
+  input.addEventListener('change', () => {
+    const files = Array.from(input.files || []);
+    input.value = '';
+    const r = importResolver;
+    importResolver = null;
+    if (r) r(files);
+  });
+}
+
+/* ------------------------------------------------------- delegated actions */
+
+async function onAppClick(e) {
+  const el = e.target.closest('[data-act]');
+  if (!el) return;
+  const act = el.dataset.act;
+
+  // ---- home
+  if (act === 'home-scan') {
+    state.scanCtx = null;
+    state.pageIndex = 0;
+    navTo('#/scan');
+    return;
+  }
+  if (act === 'home-import') {
+    const files = await pickImages(true);
+    if (!files.length) return;
+    state.pageIndex = 0;
+    const doc = await importFiles(null, files);
+    if (!doc) return;
+    replaceRouteToEditor(doc.id);
+    return;
+  }
+  if (act === 'home-lang') {
+    state.settings.lang = getLang() === 'zh' ? 'en' : 'zh';
+    saveSettings();
+    applyLanguage();
+    handleRoute();
+    return;
+  }
+  if (act === 'home-settings') { openSettingsSheet(); return; }
+  if (act === 'home-install') {
+    if (deferredPrompt) {
+      try { deferredPrompt.prompt(); await deferredPrompt.userChoice; } catch { /* ignore */ }
+      deferredPrompt = null;
+      handleRoute();
+    } else {
+      toast(t('installHint'));
+    }
+    return;
+  }
+  if (act === 'doc-open') {
+    state.pageIndex = 0;
+    state.doc = null;
+    navTo(`#/doc/${encodeURIComponent(el.dataset.id)}`);
+    return;
+  }
+  if (act === 'doc-del') {
+    const id = el.dataset.id;
+    const doc = state.docs.find((d) => d.id === id);
+    const ok = await confirmDialog({
+      title: t('deleteDocTitle'),
+      body: t('deleteDocBody', { title: (doc && doc.title) || t('editorTitleDefault') }),
+      confirmLabel: t('delete'), danger: true,
+    });
+    if (!ok) return;
+    try { await store.deleteDoc(id); } catch (e2) { console.warn(e2); }
+    handleRoute();
+    return;
+  }
+
+  // ---- editor (all guarded while a reprocess is running)
+  if (state.view === 'editor') {
+    const doc = state.doc;
+    if (!doc) return;
+    const page = doc.pages[state.pageIndex];
+    if (act === 'editor-back') { state.doc = null; goHome(); return; }
+    if (act === 'editor-export') { openExportSheet(); return; }
+    if (state.busy) return;
+    if (act === 'editor-rename') {
+      const v = await promptDialog({ title: t('rename'), value: doc.title || '', placeholder: t('editorTitleDefault'), confirmLabel: t('save') });
+      if (v && v !== doc.title) {
+        doc.title = v;
+        try { await store.putDoc(doc); } catch (e2) { console.warn(e2); }
+        refreshEditor();
+      }
+      return;
+    }
+    if (act === 'editor-select') {
+      const i = parseInt(el.dataset.index, 10);
+      if (Number.isFinite(i) && i !== state.pageIndex && doc.pages[i]) {
+        state.pageIndex = i;
+        refreshEditor();
+      }
+      return;
+    }
+    if (act === 'editor-add') { openAddPageSheet(); return; }
+    if (!page) return;
+    if (act === 'editor-filter') {
+      const f = el.dataset.filter;
+      if (!f || f === page.filter) return;
+      page.filter = f;
+      await reprocessCurrent();
+      return;
+    }
+    if (act === 'editor-rotate') {
+      page.rotation = ((page.rotation || 0) + 1) % 4;
+      await reprocessCurrent();
+      return;
+    }
+    if (act === 'editor-deskew') {
+      page.autoDeskew = !(page.autoDeskew !== false);
+      await reprocessCurrent();
+      return;
+    }
+    if (act === 'editor-border') {
+      page.trimBorder = !(page.trimBorder !== false);
+      await reprocessCurrent();
+      return;
+    }
+    if (act === 'editor-delete') { await deleteCurrentPage(); return; }
+    if (act === 'editor-crop') {
+      try { history.pushState({ fromEditor: true }, '', `#/doc/${encodeURIComponent(doc.id)}/crop/${state.pageIndex}`); } catch { /* ignore */ }
+      handleRoute();
+      return;
+    }
+  }
+}
+
+/* ---------------------------------------------------------------- PWA glue */
+
+function isStandalone() {
+  try {
+    return (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches) || window.navigator.standalone === true;
+  } catch { return false; }
+}
+function isIOS() {
+  return /iphone|ipad|ipod/i.test(navigator.userAgent || '');
+}
+
+function setupPwa() {
+  window.addEventListener('beforeinstallprompt', (e) => {
+    e.preventDefault();
+    deferredPrompt = e;
+    if (state.view === 'home') handleRoute();
+  });
+  window.addEventListener('appinstalled', () => {
+    deferredPrompt = null;
+    if (state.view === 'home') handleRoute();
+  });
+  const secure = location.protocol === 'https:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1' || location.hostname === 'appassets.androidplatform.net';
+  // The Android app serves bundled assets locally — no service worker needed there.
+  if ('serviceWorker' in navigator && secure && !androidBridge()) {
+    window.addEventListener('load', () => {
+      navigator.serviceWorker.register('./sw.js').catch((e) => console.warn('[sw]', e));
+    });
+  }
+}
+
+/* ------------------------------------------------------------- Android back */
+
+function handleBack() {
+  const modalRoot = document.getElementById('modal-root');
+  if (modalRoot) {
+    const dialogs = modalRoot.querySelectorAll('.dialog-backdrop');
+    if (dialogs.length) {
+      const d = dialogs[dialogs.length - 1];
+      const cancel = d.querySelector('[data-act=cancel]');
+      if (cancel) cancel.click(); else d.remove();
+      return true;
+    }
+    const sheets = modalRoot.querySelectorAll('.sheet-backdrop');
+    if (sheets.length) {
+      const s = sheets[sheets.length - 1];
+      const btn = s.querySelector('.sheet-close');
+      if (btn) btn.click(); else s.click();
+      return true;
+    }
+  }
+  const route = parseHash();
+  if (route.name === 'home') return false;
+  if (route.name === 'scan') {
+    // keep already captured pages: behaves like the close button
+    const d = state.scanDoc;
+    state.scanCtx = null;
+    state.scanDoc = null;
+    if (d && d.pages.length > 0) replaceRouteToEditor(d.id);
+    else goHome();
+    return true;
+  }
+  if (route.name === 'crop' && history.state && history.state.fromEditor) { history.back(); return true; }
+  if (history.length > 1) {
+    history.back();
+    // If the hash did not change (e.g. duplicate entry), fall back to home.
+    setTimeout(() => { if (parseHash().name !== 'home' && state.view !== 'scan') { /* stay */ } }, 120);
+    return true;
+  }
+  goHome();
+  return true;
+}
+
+/* --------------------------------------------------------------------- init */
+
+function init() {
+  loadSettings();
+  applyLanguage();
+  bindGlobalInput();
+  const root = appRoot();
+  root.addEventListener('click', onAppClick);
+  window.addEventListener('hashchange', () => { handleRoute(); });
+  window.addEventListener('popstate', () => {
+    // Android WebView / browsers fire popstate on back; hashchange covers hash
+    // changes, popstate handles duplicate-entry cases where the hash is equal.
+  });
+  window.__handleBack = handleBack;
+  setupPwa();
+  handleRoute();
+}
+
+if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
+else init();
+
+// Expose a few internals for automated tests / debugging (non-breaking).
+window.__ds = {
+  state,
+  version: APP_VERSION,
+  getLang,
+};
