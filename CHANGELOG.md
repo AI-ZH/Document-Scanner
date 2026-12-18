@@ -2,6 +2,20 @@
 
 All notable changes to **Document Scanner** are documented here.
 
+## v1.5.1 — 2026-12-18
+
+Still-photo crop fix for dense forms/tables, pale desks and large blank handwritten areas.
+
+### Fixed
+- **Closed contour-loop detector** — edge extraction now reconstructs individual marching-squares loops instead of treating a connected edge component's convex hull as the page. This separates the outer paper boundary from dense table grids, wood grain, cables and pale floor tiles that previously merged into the frame boundary and caused `full-frame` fallback.
+- **Dense-table scoring** — contour quads are accepted only when they have sufficient edge coverage, inside/outside brightness separation, convex geometry and plausible area/aspect/angles; internal table cells are rejected by the same boundary-contrast checks.
+- **No handwriting-induced bottom-edge drift** — contour-derived corners are no longer globally PCA-refit on forms where a weak lower paper edge is surrounded by handwritten strokes; Douglas–Peucker contour vertices preserve curled and irregular borders better.
+- **Higher-resolution still detection** — imported/captured photos now run the fallback detector at up to 720 px instead of 480 px, where a weak lower edge could disappear. Live camera frames keep the lighter detector path to avoid extra heat and battery use.
+
+### Tests
+- Added a regression scene matching the real court-statistics photo: pale floor leak, wood background, dense upper table and sparse handwriting in the blank lower half.
+- 37 Node tests pass; Playwright E2E passes.
+
 ## v1.5.0 — 2026-12-18
 
 A safety-first crop release for real multi-lens Android phones, especially devices such as the Xiaomi 14 Ultra where the browser/WebView does not expose the system camera's 0.5× lens.

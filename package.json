@@ -1,6 +1,6 @@
 {
   "name": "document-scanner",
-  "version": "1.5.0",
+  "version": "1.5.1",
   "private": true,
   "type": "module",
   "description": "Mobile-first document scanner PWA + Android app: auto edge detection, perspective correction, archival-grade enhancement, multi-page PDF and searchable OCR double-layer PDF.",

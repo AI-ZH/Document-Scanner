@@ -555,6 +555,159 @@ function quadAspectOk(quad) {
   return aspect <= 5 && aspect >= 0.2;
 }
 
+/**
+ * Extract closed marching-squares contour loops from a binary edge plane.
+ *
+ * Connected-component boundaries are unordered and a page border can touch
+ * wood grain, cables or pale floor tiles.  Unit grid edges keep every stroke
+ * loop separate (including the inner hole of a thick page outline), allowing
+ * the caller to approximate and score each candidate independently.
+ *
+ * Returns arrays of [x, y] points at half-pixel grid coordinates.
+ */
+function extractContourLoops(bin, w, h) {
+  const hEdges = (h + 1) * w;
+  const hId = (x, y) => y * w + x;
+  const vId = (x, y) => hEdges + x * h + y;
+  const endpointXY = (id) => {
+    if (id < hEdges) {
+      const y = (id / w) | 0;
+      return [(id - y * w) + 0.5, y];
+    }
+    const v = id - hEdges;
+    const x = (v / h) | 0;
+    return [x, (v - x * h) + 0.5];
+  };
+
+  const ends = [];
+  const adj = new Map();
+  const addSegment = (a, b) => {
+    const sid = ends.length / 2;
+    ends.push(a, b);
+    let list = adj.get(a);
+    if (!list) { list = []; adj.set(a, list); }
+    list.push(sid);
+    list = adj.get(b);
+    if (!list) { list = []; adj.set(b, list); }
+    list.push(sid);
+  };
+
+  for (let y = 0; y < h - 1; y++) {
+    const row = y * w;
+    for (let x = 0; x < w - 1; x++) {
+      const i = row + x;
+      const code = (bin[i] ? 1 : 0) | (bin[i + 1] ? 2 : 0) |
+        (bin[i + w + 1] ? 4 : 0) | (bin[i + w] ? 8 : 0);
+      if (code === 0 || code === 15) continue;
+
+      const T = hId(x, y), R = vId(x + 1, y);
+      const B = hId(x, y + 1), L = vId(x, y);
+      const t = (code & 1) !== ((code >> 1) & 1);
+      const r = ((code >> 1) & 1) !== ((code >> 2) & 1);
+      const b = ((code >> 3) & 1) !== ((code >> 2) & 1);
+      const l = (code & 1) !== ((code >> 3) & 1);
+      const edges = [];
+      if (t) edges.push(T);
+      if (r) edges.push(R);
+      if (b) edges.push(B);
+      if (l) edges.push(L);
+
+      if (edges.length === 2) {
+        addSegment(edges[0], edges[1]);
+      } else if (edges.length === 4) {
+        // Checkerboard saddles: connect diagonally equal foreground corners so
+        // a one-pixel diagonal bridge does not merge unrelated contours.
+        if (code === 5) { addSegment(T, L); addSegment(R, B); }
+        else { addSegment(T, R); addSegment(L, B); }
+      }
+    }
+  }
+
+  const segCount = ends.length / 2;
+  const used = new Uint8Array(segCount);
+  const loops = [];
+  for (let sid = 0; sid < segCount; sid++) {
+    if (used[sid]) continue;
+    const start = ends[sid * 2];
+    let current = sid;
+    let end = ends[sid * 2 + 1];
+    const pts = [endpointXY(start), endpointXY(end)];
+    let closed = false;
+
+    for (let guard = 0; guard < segCount + 1; guard++) {
+      if (end === start) { closed = true; break; }
+      const list = adj.get(end);
+      let next = -1;
+      if (list) {
+        for (const candidate of list) {
+          if (candidate !== current && !used[candidate]) { next = candidate; break; }
+        }
+      }
+      if (next < 0) break;
+      used[current] = 1;
+      const a = ends[next * 2], b = ends[next * 2 + 1];
+      if (a === end) { end = b; pts.push(endpointXY(b)); }
+      else if (b === end) { end = a; pts.push(endpointXY(a)); }
+      else break;
+      current = next;
+    }
+    used[current] = 1;
+
+    if (closed && pts.length >= 12) loops.push(pts);
+  }
+
+  loops.sort((a, b) => b.length - a.length);
+  return loops.slice(0, 16);
+}
+
+/** Score closed edge loops as page quads. Requires real boundary evidence. */
+function contourLoopCandidate(bin, S, w, h, opts) {
+  const { smooth } = S;
+  const frameArea = w * h;
+  const loops = extractContourLoops(bin, w, h);
+  const minConf = opts.minContourConfidence ?? 0.34;
+  let best = null;
+
+  for (const pts of loops) {
+    let minX = w, maxX = 0, minY = h, maxY = 0;
+    for (const [x, y] of pts) {
+      if (x < minX) minX = x; if (x > maxX) maxX = x;
+      if (y < minY) minY = y; if (y > maxY) maxY = y;
+    }
+    if ((maxX - minX) * (maxY - minY) < frameArea * 0.035) continue;
+
+    const pq = pointsToQuad(pts, w, h);
+    if (!pq) continue;
+    let { quad } = pq;
+    if (!quadAspectOk(quad)) continue;
+    const areaRatio = quadArea(quad) / frameArea;
+    if (areaRatio < 0.04 || areaRatio > MAX_CROP_AREA) continue;
+    if (touchesFrame(quad, w, h)) continue;
+
+    const support = edgeSupport(quad, bin, w, h);
+    if (support < 0.24) continue;
+    const step = edgeStepScore(quad, S, w, h);
+    if (step < 0.28) continue;
+    const contrast = insideOutsideDiff(quad, smooth, w, h);
+    if (contrast.count >= 8 && contrast.diff < 14) continue;
+
+    const contrastScore = Math.max(0, Math.min(1, (contrast.diff - 8) / 52));
+    let conf = 0.42 * support + 0.33 * step + 0.25 * contrastScore;
+    if (pq.method === 'reduced') conf *= 0.92;
+    if (pq.method === 'rect') conf *= 0.82;
+    if (conf < minConf) continue;
+
+    // Do not run PCA line refinement here: dense handwriting near a weak,
+    // curved bottom edge can pull the fitted side inward.  RDP vertices from
+    // the closed contour are already localized and preserve curled borders.
+    if (!isConvexQuad(quad) || !quadAngleOk(quad)) continue;
+    if (!best || conf > best.conf) {
+      best = { quad, conf, areaRatio, method: 'outline', support, step };
+    }
+  }
+  return best;
+}
+
 // A quad covering (almost) the whole frame brings nothing over the raw frame.
 const MAX_CROP_AREA = 0.965;
 
@@ -596,8 +749,24 @@ function gradientCandidate(S, w, h, opts, compsOut) {
   const thr = Math.max(otsuFromHist(hist), opts.minGradient ?? 30);
   for (let i = 0; i < w * h; i++) bin0[i] = mag[i] > thr ? 1 : 0;
 
-  // Dilate twice so broken document borders connect into one component.
+  // Closed contour loops work especially well for dense tables whose internal
+  // rules connect to the page border: one dilation closes anti-alias gaps while
+  // avoiding the two-dilation merge with wood grain/cables.  Live preview can
+  // opt out because contour extraction is more expensive per frame.
+  const useContours = opts.contourFallback !== false;
+  let best = null;
+  if (useContours) {
+    try { best = contourLoopCandidate(bin0, S, w, h, opts); } catch (e) { best = null; }
+  }
   dilate3(bin0, w, h, tmpB, bin);
+  if (useContours) {
+    try {
+      const d1 = contourLoopCandidate(bin, S, w, h, opts);
+      if (d1 && (!best || d1.conf > best.conf)) best = d1;
+    } catch (e) { /* keep component candidate */ }
+  }
+
+  // Dilate again so broken document borders connect into one component.
   dilate3(bin, w, h, tmpB, bin);
 
   components(bin, w, h, label, stack, compsOut);
@@ -607,7 +776,6 @@ function gradientCandidate(S, w, h, opts, compsOut) {
     .sort((a, b) => b.bboxArea - a.bboxArea)
     .slice(0, 2);
 
-  let best = null;
   for (const comp of cands) {
     const pts = boundaryPoints(label, comp, w, h);
     if (pts.length < 12) continue;

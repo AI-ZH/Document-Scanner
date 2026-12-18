@@ -48,7 +48,9 @@ function detectOnCanvas(canvas, previewSide = 720) {
   pctx.drawImage(canvas, 0, 0, pw, ph);
   const raster = { width: pw, height: ph, data: pctx.getImageData(0, 0, pw, ph).data };
   pc.width = 0; pc.height = 0;
-  const d = detectQuad(raster, { maxSide: 480 });
+  // Still photos have enough resolution for the slower contour-loop fallback;
+  // 480px can merge a weak lower paper edge with handwriting on dense tables.
+  const d = detectQuad(raster, { maxSide: 720 });
   if (!d || !(d.confidence > 0.25) || d.source === 'full') return null;
   // Reject geometrically implausible quads (table edges, wild extrapolation).
   const evaluation = evaluateQuad(d.quad, pw, ph, {

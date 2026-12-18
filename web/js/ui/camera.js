@@ -886,7 +886,7 @@ export class CameraScanner {
     fctx.drawImage(video, cropX, cropY, cropW, cropH, 0, 0, fw, fh);
     const img = fctx.getImageData(0, 0, fw, fh);
     const raster = { width: fw, height: fh, data: img.data };
-    const det = detectQuad(raster, { maxSide: FRAME_SIDE });
+    const det = detectQuad(raster, { maxSide: FRAME_SIDE, contourFallback: false });
     const now = performance.now();
 
     if (det.confidence > 0.25 && det.source !== 'full') {

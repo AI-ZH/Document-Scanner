@@ -126,6 +126,46 @@ test('detectQuad finds the page corners within a few pixels', () => {
   }
 });
 
+test('detectQuad handles a dense table above a blank handwritten lower half', () => {
+  // Regression for the real court-statistics photo: pale floor leaks into the
+  // paper mask, while table rules and a cable create stronger edges than the
+  // weak lower paper border.
+  const W = 540, H = 720;
+  const r = createRaster(W, H, 132, 88, 55);
+  fillQuad(r, [
+    { x: 0, y: 0 }, { x: 245, y: 0 }, { x: 178, y: 205 }, { x: 0, y: 318 },
+  ], [202, 207, 205]);
+  // Wood-grain-like broad stripes.
+  for (let y = 0; y < H; y += 13) fillRect(r, 0, y, W, 2, [116, 76, 48]);
+
+  const quad = [
+    { x: 80, y: 210 }, { x: 493, y: 224 }, { x: 497, y: 505 }, { x: 59, y: 497 },
+  ];
+  fillQuad(r, quad, [239, 242, 241]);
+
+  // Dense table occupying only the upper portion of the sheet.
+  for (let y = 238; y <= 354; y += 12) fillRect(r, 92, y, 392, 2, [55, 58, 62]);
+  for (let x = 92; x <= 484; x += 34) fillRect(r, x, 238, 2, 118, [55, 58, 62]);
+  fillRect(r, 330, 226, 145, 12, [214, 190, 92]);
+  // Sparse handwriting in the blank lower half.
+  for (let i = 0; i < 7; i++) {
+    fillRect(r, 150 + i * 38, 392 + (i % 3) * 24, 42, 2, [42, 45, 52]);
+  }
+  // Dark cable/background clutter outside the page.
+  fillRect(r, 360, 168, 170, 7, [20, 20, 22]);
+  fillRect(r, 500, 170, 8, 95, [20, 20, 22]);
+
+  const det = detectQuad(r, { maxSide: 720 });
+  assert.notEqual(det.source, 'full', `source=${det.source} conf=${det.confidence}`);
+  assert.ok(det.confidence > 0.3, `confidence ${det.confidence}`);
+  for (let i = 0; i < 4; i++) {
+    const dx = det.quad[i].x - quad[i].x;
+    const dy = det.quad[i].y - quad[i].y;
+    assert.ok(Math.hypot(dx, dy) < 16,
+      `corner ${i}: got (${det.quad[i].x.toFixed(1)},${det.quad[i].y.toFixed(1)}) expected (${quad[i].x},${quad[i].y})`);
+  }
+});
+
 test('detectQuad ignores an inner table on a full-frame page', () => {
   const r = createRaster(600, 800, 252, 252, 252);
   // big black-bordered table with strong edges, touching nothing
