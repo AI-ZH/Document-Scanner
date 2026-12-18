@@ -101,8 +101,6 @@ const STRINGS = {
     color: ['鲜艳色彩', 'Color'],
     gray: ['灰度', 'Grayscale'],
     bw: ['黑白', 'B&W'],
-    archival: ['档案级', 'Archival'],
-    archival_bw: ['档案级黑白', 'Archival B&W'],
   },
   filterDescs: {
     original: ['仅透视校正，不做增强', 'Perspective fix only, no enhancement'],
@@ -110,10 +108,7 @@ const STRINGS = {
     color: ['增强色彩与饱和度，适合印章、彩色图表', 'Richer colours for stamps, charts and photos'],
     gray: ['去除色彩，文字更清晰，体积更小', 'Clean grayscale text, smaller files'],
     bw: ['自适应二值化并去噪点，锐利如印刷', 'Adaptive binarization with despeckling'],
-    archival: ['A4 · 300 DPI：自动纠偏、去黑边、降噪、锐化', 'A4 · 300 DPI: deskew, edge cleanup, denoise, sharpen'],
-    archival_bw: ['A4 · 300 DPI 黑白：Sauvola 二值化 + 去噪点', 'A4 · 300 DPI B&W: Sauvola binarization + despeckle'],
   },
-  filterArchivalTag: ['档案级 · 300 DPI', 'Archival · 300 DPI'],
   stageWarp: ['透视校正…', 'Correcting perspective…'],
   stageTrim: ['去除黑边…', 'Cleaning borders…'],
   stageEnhance: ['增强画质…', 'Enhancing image…'],
@@ -180,7 +175,7 @@ const STRINGS = {
   setClearConfirm: ['清空全部文档？', 'Delete all documents?'],
   setClearBody: ['所有已保存的扫描文档都会从本机删除。', 'Every saved scan will be removed from this device.'],
   setAbout: ['关于', 'About'],
-  setAboutText: ['Document Scanner 是一款本地优先的文档扫描工具：边缘检测、透视校正、自动纠偏、档案级增强、OCR 双层 PDF，全部在浏览器/手机本地完成，无需服务器。', 'Document Scanner is a local-first scanning tool: edge detection, perspective correction, auto-straightening, archival enhancement and searchable OCR PDFs — all on your device, no server involved.'],
+  setAboutText: ['Document Scanner 是一款本地优先的文档扫描工具：边缘检测、透视校正、自动纠偏、自动增强、OCR 双层 PDF，全部在浏览器/手机本地完成，无需服务器。', 'Document Scanner is a local-first scanning tool: edge detection, perspective correction, auto-straightening, automatic enhancement and searchable OCR PDFs — all on your device, no server involved.'],
   setAppearance: ['外观', 'Appearance'],
   cleared: ['已清空', 'All data cleared'],
 

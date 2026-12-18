@@ -1,14 +1,48 @@
 /**
  * Browser glue between stored blobs / canvases and the pure-JS CV pipeline.
+ *
+ * Two caches keep the editor responsive: decoded source canvases and rectified
+ * (warped) rasters. Changing a filter or a toggle reuses both, so a tap costs a
+ * filter pass and one encode instead of decode + getImageData + detect + warp.
  */
-import { createRaster, toGray } from '../cv/image.js';
 import { detectQuad } from '../cv/detect.js';
-import { fullQuad, processPage, isBilevelFilter, dpiForRaster } from '../cv/pipeline.js';
+import { processPage, fullQuad, isBilevelFilter } from '../cv/pipeline.js';
+import { warpPerspective, quadOutputSize, rotate90, orderCorners, clampQuad } from '../cv/geometry.js';
 import { store } from './store.js';
-import { uid, decodeImage, rasterToCanvas, clamp } from './util.js';
-import { evaluateQuad, isMarginalQuad } from './quad-guard.js';
+import { uid, decodeImage, rasterToCanvas } from './util.js';
+import { repairQuad } from './crop-decision.js';
 
 export const MAX_SOURCE_SIDE = 3400; // stored original resolution cap
+/** Long side used for the on-screen / stored page bitmap. */
+export const PROC_MAX_SIDE = 2600;
+
+/* ------------------------------------------------------------------ caches */
+
+const SRC_CACHE = new Map();   // pageKey -> {key, raster}
+const WARP_CACHE = new Map();  // pageKey -> {key, raster}
+const CACHE_LIMIT = 3;
+
+function pageKey(docId, pageId) { return `${docId}:${pageId}`; }
+
+function touch(map, key, value) {
+  map.delete(key);
+  map.set(key, value);
+  while (map.size > CACHE_LIMIT) {
+    const oldest = map.keys().next().value;
+    const rec = map.get(oldest);
+    if (rec && rec.raster) rec.raster.data = null;
+    map.delete(oldest);
+  }
+}
+
+/** Drop cached bitmaps for a page (call when it is deleted or replaced). */
+export function clearPageCache(docId, pageId) {
+  const key = pageKey(docId, pageId);
+  const s = SRC_CACHE.get(key);
+  if (s && s.raster) s.raster.data = null;
+  SRC_CACHE.delete(key);
+  WARP_CACHE.delete(key);
+}
 
 /** Draw an ImageBitmap-like source into a canvas (optionally scaling to maxSide). */
 export function drawToCanvas(source, sw, sh, maxSide = 0) {
@@ -33,10 +67,61 @@ export function canvasToRaster(canvas) {
 }
 
 /**
+ * Decode the stored original once and keep its pixel buffer for the session.
+ * Reading an RGBA buffer back out of a canvas costs ~30 ms per 15 MP, which was
+ * paid on every filter tap before this cache existed.
+ */
+async function sourceRaster(doc, page) {
+  const key = pageKey(doc.id, page.id);
+  const sig = `${page.srcW}x${page.srcH}`;
+  const hit = SRC_CACHE.get(key);
+  if (hit && hit.key === sig) { touch(SRC_CACHE, key, hit); return hit.raster; }
+  const orig = await store.getBlob(store.blobKey(doc.id, page.id, 'orig'));
+  if (!orig) throw new Error('missing original image');
+  const bmp = await decodeImage(orig);
+  const canvas = drawToCanvas(bmp, page.srcW, page.srcH, 0);
+  if (bmp.close) bmp.close();
+  const raster = canvasToRaster(canvas);
+  canvas.width = 0; canvas.height = 0;
+  touch(SRC_CACHE, key, { key: sig, raster });
+  return raster;
+}
+
+/**
+ * Rectified page raster (perspective + rotation) at the stored page size.
+ * Reused across filter/toggle changes; only corners/rotation invalidate it.
+ */
+function rectifiedRaster(doc, page, src, quad, maxSide) {
+  const key = pageKey(doc.id, page.id);
+  const q = quad && quad.length === 4
+    ? clampQuad(orderCorners(quad), page.srcW, page.srcH)
+    : fullQuad(page.srcW, page.srcH);
+  const size = quadOutputSize(q, maxSide);
+  const sig = [
+    page.srcW, page.srcH, size.width, size.height,
+    page.rotation || 0,
+    ...q.map((p) => `${Math.round(p.x)},${Math.round(p.y)}`),
+  ].join('|');
+  const hit = WARP_CACHE.get(key);
+  if (hit && hit.key === sig) { touch(WARP_CACHE, key, hit); return hit.raster; }
+  let raster = warpPerspective(src, q, size.width, size.height);
+  const rot = (((page.rotation || 0) % 4) + 4) % 4;
+  if (rot) raster = rotate90(raster, rot);
+  touch(WARP_CACHE, key, { key: sig, raster });
+  return raster;
+}
+
+function cloneRaster(raster) {
+  return { width: raster.width, height: raster.height, data: new Uint8ClampedArray(raster.data) };
+}
+
+/* ---------------------------------------------------------------- detection */
+
+/**
  * Detect the page quad on a small preview drawn from an existing canvas.
  * Returns coordinates in `canvas` pixel space, or null.
  */
-function detectOnCanvas(canvas, previewSide = 720) {
+function detectOnCanvas(canvas, previewSide = 760) {
   const scale = Math.min(1, previewSide / Math.max(canvas.width, canvas.height));
   const pw = Math.max(8, Math.round(canvas.width * scale));
   const ph = Math.max(8, Math.round(canvas.height * scale));
@@ -48,21 +133,19 @@ function detectOnCanvas(canvas, previewSide = 720) {
   pctx.drawImage(canvas, 0, 0, pw, ph);
   const raster = { width: pw, height: ph, data: pctx.getImageData(0, 0, pw, ph).data };
   pc.width = 0; pc.height = 0;
-  // Still photos have enough resolution for the slower contour-loop fallback;
-  // 480px can merge a weak lower paper edge with handwriting on dense tables.
-  const d = detectQuad(raster, { maxSide: 720 });
+  // maxSide >= previewSide so the detector runs on the preview grid itself:
+  // resampling a 570×760 preview down to 540×720 blurs the thin page border and
+  // loses the closed-contour candidate entirely.
+  const d = detectQuad(raster, { maxSide: Math.max(pw, ph) });
   if (!d || !(d.confidence > 0.25) || d.source === 'full') return null;
-  // Reject geometrically implausible quads (table edges, wild extrapolation).
-  const evaluation = evaluateQuad(d.quad, pw, ph, {
-    slackX: 0.15, slackY: 0.15, minAreaRatio: 0.02, minSideDiagRatio: 0.06,
-  });
-  if (!evaluation.ok) return null;
+  const fixed = repairQuad(d.quad, pw, ph);
+  if (!fixed) return null;
   const kx = canvas.width / pw, ky = canvas.height / ph;
   return {
-    quad: evaluation.quad.map((p) => ({ x: Math.round(p.x * kx), y: Math.round(p.y * ky) })),
+    quad: fixed.quad.map((p) => ({ x: Math.round(p.x * kx), y: Math.round(p.y * ky) })),
     confidence: d.confidence,
     source: d.source,
-    marginal: evaluation.visibleAreaRatio < 0.18 || evaluation.maxOutside > 0.05,
+    repaired: fixed.repaired,
   };
 }
 
@@ -85,15 +168,46 @@ export async function normalizeSourceBlob(blob) {
   if (bmp.close) bmp.close();
   let det = null;
   try { det = detectOnCanvas(canvas); } catch (e) { det = null; }
-  // If already JPEG within limits and not re-encoded before, still re-encode to
-  // normalise EXIF orientation and colour profile.
-  const out = await new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', 0.93));
-  const res = { blob: out, width: canvas.width, height: canvas.height, det };
+  const framePaper = det ? 0 : borderPaperRatio(canvas);
+  const out = await new Promise((r) => canvas.toBlob(r, 'image/jpeg', 0.95));
+  const width = canvas.width, height = canvas.height;
   canvas.width = 0; canvas.height = 0;
-  return res;
+  return { blob: out || blob, width, height, det, framePaper };
 }
 
 export function defaultFilterName() { return 'auto'; }
+
+/**
+ * How "paper-like" the outermost band of the photo is.
+ *
+ * Used only when edge detection finds nothing: if the frame is already almost
+ * entirely bright, low-saturation paper, the photo is a page that was cropped
+ * by another camera app and a "review the crop" prompt would be pure noise.
+ */
+function borderPaperRatio(canvas) {
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  const { width: w, height: h } = canvas;
+  const band = Math.max(2, Math.round(Math.min(w, h) * 0.04));
+  const strips = [
+    [0, 0, w, band], [0, h - band, w, band],
+    [0, 0, band, h], [w - band, 0, band, h],
+  ];
+  let paper = 0, total = 0;
+  for (const [x, y, sw, sh] of strips) {
+    if (sw <= 0 || sh <= 0) continue;
+    const d = ctx.getImageData(x, y, sw, sh).data;
+    const step = Math.max(1, Math.floor((sw * sh) / 4000));
+    for (let i = 0; i < sw * sh; i += step) {
+      const p = i * 4;
+      const r = d[p], g = d[p + 1], b = d[p + 2];
+      const l = 0.299 * r + 0.587 * g + 0.114 * b;
+      const chroma = Math.max(r, g, b) - Math.min(r, g, b);
+      total++;
+      if (l > 150 && chroma < 42) paper++;
+    }
+  }
+  return total ? paper / total : 0;
+}
 
 /** Create a new page record for a doc from a raw photo blob. */
 export async function createPageFromPhoto(blob, {
@@ -117,16 +231,30 @@ export async function createPageFromPhoto(blob, {
     detected: false,
     detConfidence: 0,
     cropSuspect: false,
+    cropSource: 'none',
+    fullPageLikely: false,
     cornersManual: false,
     cropGuardReasons: [],
     ocrLangs: [],
     createdAt: Date.now(),
   };
-  if (page.autoCrop && src.det) {
-    page.corners = src.det.quad;
-    page.detected = true;
-    page.detConfidence = src.det.confidence || 0;
-    page.cropSuspect = !!src.det.marginal;
+  if (page.autoCrop) {
+    if (src.det) {
+      page.corners = src.det.quad;
+      page.detected = true;
+      page.detConfidence = src.det.confidence || 0;
+      page.cropSource = 'still';
+      page.cropSuspect = !!src.det.repaired;
+    } else {
+      // Auto crop was requested but nothing was found. If the frame is already
+      // all paper (a photo cropped by another camera app) there is nothing to
+      // fix; otherwise say so, loudly enough that the editor offers the manual
+      // crop instead of showing a silent full page.
+      page.fullPageLikely = (src.framePaper || 0) >= 0.85;
+      page.cropSuspect = !page.fullPageLikely;
+      if (!page.fullPageLikely) page.cropGuardReasons = ['no-usable-quad'];
+      else page.cropGuardReasons = ['frame-is-paper'];
+    }
   }
   page._sourceBlob = src.blob; // transient, persisted by the caller
   return page;
@@ -139,14 +267,15 @@ export async function createPageFromPhoto(blob, {
 export async function detectPageCorners(page, origBlob) {
   const bmp = await decodeImage(origBlob);
   const fullW = page.srcW, fullH = page.srcH;
-  const canvas = drawToCanvas(bmp, fullW, fullH, 720);
+  const canvas = drawToCanvas(bmp, fullW, fullH, 760);
   if (bmp.close) bmp.close();
-  const det = detectOnCanvas(canvas, 720);
+  const det = detectOnCanvas(canvas, 760);
   const cw = canvas.width, ch = canvas.height;
   canvas.width = 0; canvas.height = 0;
   if (det) {
     const kx = fullW / cw, ky = fullH / ch;
     det.quad = det.quad.map((p) => ({ x: Math.round(p.x * kx), y: Math.round(p.y * ky) }));
+    det.marginal = false;
     return det;
   }
   // Nothing found: report the full frame so callers can tell "no edges".
@@ -186,45 +315,56 @@ export function rasterToThumb(raster, maxSize = 148) {
 /**
  * Process a page end-to-end: load original → run pipeline → store proc blob,
  * thumbnail and updated metrics on the page object. Caller persists the doc.
+ *
+ * A stored quad that was accepted at capture time is *repaired* rather than
+ * re-rejected here, so the page never silently loses the crop the user framed.
  * @param {object} doc
  * @param {object} page
- * @param {{onStage?:(stage:string)=>void, quality?:number}} [opts]
+ * @param {{onStage?:(stage:string)=>void, quality?:number, maxSide?:number}} [opts]
  */
 export async function processStoredPage(doc, page, opts = {}) {
-  const orig = await store.getBlob(store.blobKey(doc.id, page.id, 'orig'));
-  if (!orig) throw new Error('missing original image');
-  const bmp = await decodeImage(orig);
-  const canvas = drawToCanvas(bmp, page.srcW, page.srcH, 0);
-  if (bmp.close) bmp.close();
-  const raster = canvasToRaster(canvas);
-  canvas.width = 0; canvas.height = 0;
+  const src = await sourceRaster(doc, page);
 
   let quad = page.autoCrop !== false && page.corners && page.corners.length === 4
     ? page.corners
     : null;
-  if (quad && !page.cornersManual) {
-    const evaluation = evaluateQuad(quad, page.srcW, page.srcH, {
-      slackX: 0.18, slackY: 0.18, minAreaRatio: 0.02, minSideDiagRatio: 0.06,
-    });
-    if (!evaluation.ok) {
-      // Never warp a geometrically impossible auto quad: keep the full photo
-      // and ask the user to adjust manually instead of producing black wedges.
+  if (quad) {
+    const fixed = repairQuad(quad, page.srcW, page.srcH);
+    if (fixed) {
+      quad = fixed.quad;
+      page.cropSuspect = !!fixed.repaired;
+    } else {
       quad = null;
       page.cropSuspect = true;
-      page.cropGuardReasons = evaluation.reasons;
-    } else if (isMarginalQuad(evaluation, page.detConfidence || 0)) {
-      page.cropSuspect = true;
+      page.cropGuardReasons = ['unrepairable-quad'];
+    }
+  } else if (page.autoCrop !== false) {
+    // No crop available at all. A page that is already just paper (cropped by
+    // another camera app) needs no prompt; anything else gets flagged so the
+    // editor offers a one-tap fix.
+    page.cropSuspect = !page.fullPageLikely;
+    if (!page.cropGuardReasons || !page.cropGuardReasons.length) {
+      page.cropGuardReasons = [page.fullPageLikely ? 'frame-is-paper' : 'no-usable-quad'];
     }
   }
 
+  const maxSide = opts.maxSide ?? PROC_MAX_SIDE;
+  const base = rectifiedRaster(doc, page, src, quad, maxSide);
+  const raster = cloneRaster(base);
+
   const res = await processPage(raster, {
-    quad,
-    rotation: page.rotation || 0,
+    quad: null,               // already rectified above
+    rectified: true,
+    rotation: 0,
     filter: page.filter || 'auto',
     trimBorder: page.trimBorder !== false,
     autoDeskew: page.autoDeskew !== false,
     textCrop: page.textCrop !== false,
   }, (stage) => { if (opts.onStage) opts.onStage(stage); });
+
+  // Hand the fresh bitmap to the caller before encoding: the editor can show
+  // the result immediately instead of waiting for JPEG + IndexedDB + decode.
+  if (opts.onRaster) { try { opts.onRaster(res.raster); } catch (e) { /* display only */ } }
 
   // release big buffers early
   raster.data = null;
@@ -236,6 +376,8 @@ export async function processStoredPage(doc, page, opts = {}) {
   page.skew = res.meta.skew;
   page.textTrimmed = !!res.meta.textTrimmed;
   page.bilevel = bilevel;
+  page.cropped = !!quad;
+  page.cropSource = quad ? (page.cornersManual ? 'manual' : (page.cropSource === 'live' ? 'live' : 'still')) : 'none';
   page.thumb = rasterToThumb(res.raster, 148);
   page.processedAt = Date.now();
   page.ocrLangs = [];
@@ -243,9 +385,10 @@ export async function processStoredPage(doc, page, opts = {}) {
   page._type = blob.type;
   res.raster.data = null;
 
+  if (opts.store === false) return page; // quick preview pass (caller restores metrics)
   await store.putBlob(store.blobKey(doc.id, page.id, 'proc'), blob);
   await store.deleteBlobsByPrefix(`${doc.id}:${page.id}:ocr:`);
   return page;
 }
 
-export { processPage, fullQuad, dpiForRaster, toGray, createRaster };
+export { processPage, fullQuad };

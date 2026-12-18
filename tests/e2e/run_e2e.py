@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """End-to-end test for Document Scanner (web/PWA) in headless Chromium.
 
-Covers: import photos → edge detection → editor → archival reprocess → corner
+Covers: import photos → edge detection → editor → filter reprocess → corner
 editor (drag + apply) → OCR double-layer PDF export → images ZIP export →
 language switch → live camera scan with a fake video device.
 
@@ -139,8 +139,8 @@ def main():
             page.wait_for_selector(".view-editor", timeout=timeout)
             page.wait_for_function("""() => {
                 const b = document.querySelector('.preview-busy');
-                const img = document.querySelector('.preview-img');
-                return (!b || b.hidden) && img && img.src && img.naturalWidth > 0;
+                const cv = document.querySelector('.preview-img');
+                return (!b || b.hidden) && cv && cv.width > 0;
             }""", timeout=timeout)
 
         def wait_reprocessed(prev_ts):
@@ -149,15 +149,15 @@ def main():
                 if (!d) return false;
                 const p = d.pages[s.pageIndex];
                 const busy = document.querySelector('.preview-busy');
-                const img = document.querySelector('.preview-img');
-                return p && p.processedAt > prev && (!busy || busy.hidden) && img && img.naturalWidth > 0 && !s.busy;
+                const cv = document.querySelector('.preview-img');
+                return p && p.processedAt > prev && (!busy || busy.hidden) && cv && cv.width > 0;
             }""", arg=prev_ts, timeout=90000)
 
         print("1. Load home (English)")
         page.goto(base, wait_until="load")
         page.wait_for_selector(".view-home h1", timeout=15000)
         check(page.inner_text("h1").strip() == "Document Scanner", "home renders in English")
-        check(page.evaluate("() => window.__ds.version") == "1.5.1", "app version is 1.5.1")
+        check(page.evaluate("() => window.__ds.version") == "2.0.0", "app version is 2.0.0")
         page.wait_for_timeout(500)
 
         print("2. Import two photos → editor")
@@ -218,17 +218,19 @@ def main():
         print("  auto crop on:", a2)
         check(a2["autoCrop"] is True and a2["corners"] is True and a2["w"] < 1100, "auto crop switch on → cropped to the detected edges again")
 
-        print("3. Archival filter (A4 · 300 DPI)")
+        print("3. Black & white filter — no blocking overlay, fast switch")
         prev = page.evaluate("() => window.__ds.state.doc.pages[0].processedAt")
-        page.click('.filter-chip[data-filter="archival"]')
+        page.click('.filter-chip[data-filter="bw"]')
+        # The overlay must not come back for a filter change: the preview keeps
+        # the previous bitmap until the new one is ready.
+        check(page.locator(".preview-busy:not([hidden])").count() == 0, "no blocking spinner on a filter switch")
         wait_reprocessed(prev)
-        a = page.evaluate("() => { const p = window.__ds.state.doc.pages[0]; return {w:p.outW,h:p.outH,dpi:p.dpi,f:p.filter}; }")
-        print("  archival:", a)
-        check(max(a["w"], a["h"]) == 3508, "archival long side = 3508 px (A4 @ 300 DPI)")
-        check(a["dpi"] >= 299, "archival dpi ≈ 300")
-        check(page.locator(".meta-tag").count() == 1, "archival tag shown")
+        a = page.evaluate("() => { const p = window.__ds.state.doc.pages[0]; return {w:p.outW,h:p.outH,dpi:p.dpi,f:p.filter,bilevel:p.bilevel}; }")
+        print("  bw:", a)
+        check(a["f"] == "bw" and a["bilevel"] is True, "bw filter is bilevel")
+        check(page.locator(".meta-tag").count() == 0, "no archival badge in the meta row")
         page.wait_for_timeout(250)
-        shot(page, "archival.png")
+        shot(page, "bw.png")
 
         print("4. Back to Auto, select page 2")
         prev = page.evaluate("() => window.__ds.state.doc.pages[0].processedAt")

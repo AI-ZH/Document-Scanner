@@ -11,7 +11,7 @@ import {
 import { detectQuad } from '../web/js/cv/detect.js';
 import { estimateSkew } from '../web/js/cv/deskew.js';
 import { normalizeIllumination, binarizeSauvola, despeckle } from '../web/js/cv/enhance.js';
-import { processPage, ARCHIVAL_LONG_SIDE } from '../web/js/cv/pipeline.js';
+import { processPage } from '../web/js/cv/pipeline.js';
 import { detectContentBox, trimToContent } from '../web/js/cv/content.js';
 
 function fillRect(r, x0, y0, w, h, [rr, gg, bb]) {
@@ -370,31 +370,23 @@ test('binarizeSauvola + despeckle produce clean bilevel output', () => {
   assert.ok(g2[45 * w + 35] < 60, 'real text survives despeckle');
 });
 
-test('pipeline: archival output is 300 DPI A4 long side and clean', async () => {
-  const { raster, quad } = makeDocPhoto(800, 600);
-  const stages = [];
-  const res = await processPage(raster, { quad, filter: 'archival' }, (s) => { stages.push(s); });
-  assert.equal(Math.max(res.raster.width, res.raster.height), ARCHIVAL_LONG_SIDE);
-  assert.ok(Math.abs(res.dpi - 300) < 1.5, `dpi ${res.dpi}`);
-  assert.ok(stages.includes('warp') && stages.includes('enhance'));
-  const g = toGray(res.raster);
-  const { width: w, height: h } = res.raster;
-  assert.ok(g[3 * w + 3] > 200, 'corner is clean');
-
-  const bw = await processPage(raster, { quad, filter: 'archival_bw' });
-  const gb = toGray(bw.raster);
-  let white = 0, black = 0;
-  for (let i = 0; i < gb.length; i += 97) { if (gb[i] > 200) white++; else if (gb[i] < 60) black++; }
-  assert.ok(white > black, 'bilevel page is mostly white');
-  assert.ok(black > 20, 'text survives binarization');
-});
-
 test('pipeline: original keeps raw warp, auto trims & stays small for preview', async () => {
   const { raster, quad } = makeDocPhoto(800, 600);
   const orig = await processPage(raster, { quad, filter: 'original' });
   assert.ok(orig.raster.width < 650 && orig.raster.height < 500);
-  const prev = await processPage(raster, { quad, filter: 'archival', preview: true });
+  const prev = await processPage(raster, { quad, filter: 'auto', preview: true });
   assert.ok(Math.max(prev.raster.width, prev.raster.height) <= 422);
+});
+
+test('pipeline: rectified input skips the warp and keeps its geometry', async () => {
+  // The editor reuses a cached, already-corrected bitmap between filter
+  // changes; the pipeline must then not warp again.
+  const r = createRaster(400, 560, 245, 245, 242);
+  fillRect(r, 60, 80, 280, 20, [30, 30, 30]);
+  const res = await processPage(r, { filter: 'auto', rectified: true });
+  assert.equal(res.meta.quad[1].x, 400);
+  assert.ok(Math.abs(res.raster.width - 400) <= 2, `width ${res.raster.width}`);
+  assert.ok(Math.abs(res.raster.height - 560) <= 2, `height ${res.raster.height}`);
 });
 
 test('resizeRaster area-averaging keeps average colour', () => {
@@ -445,7 +437,7 @@ test('content crop: a blank page and a full-width shadow band are not treated as
   assert.ok(box.x >= 180 && box.x + box.w <= 620, 'band does not widen the box');
 });
 
-test('pipeline: textCrop option trims margins, archival is exempt', async () => {
+test('pipeline: textCrop option trims margins around the content', async () => {
   const r = createRaster(800, 1000, 250, 250, 248);
   fillRect(r, 0, 0, 800, 8, [20, 20, 20]); // a thin dark frame around the page
   fillRect(r, 0, 992, 800, 8, [20, 20, 20]);
@@ -463,7 +455,4 @@ test('pipeline: textCrop option trims margins, archival is exempt', async () => 
   assert.ok(stages.includes('content'));
   assert.ok(on.raster.width < off.raster.width * 0.72, `${on.raster.width} vs ${off.raster.width}`);
   assert.ok(on.raster.height < off.raster.height * 0.55, `${on.raster.height} vs ${off.raster.height}`);
-  const arch = await processPage(r, { filter: 'archival', textCrop: true });
-  assert.equal(Math.max(arch.raster.width, arch.raster.height), ARCHIVAL_LONG_SIDE);
-  assert.equal(arch.meta.textTrimmed, false);
 });

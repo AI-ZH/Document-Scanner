@@ -1,6 +1,6 @@
 # Document Scanner
 
-**Turn your phone into a fast, private, archival-grade document scanner.**
+**Turn your phone into a fast, private document scanner.**
 Capture pages with the camera (or import photos), let the app find the paper edges, straighten, clean and enhance them, combine multiple pages, and export a single **PDF — optionally a searchable double-layer PDF with an invisible OCR text layer** — or plain images. Everything runs **100% on your device**: no server, no upload, no account.
 
 <p>
@@ -8,9 +8,9 @@ Capture pages with the camera (or import photos), let the app find the paper edg
   <a href="https://github.com/AI-ZH/Document-Scanner/releases/latest"><b>⬇ Download Android APK</b></a>
 </p>
 
-| Home | Live scan | Editor | Archival mode |
+| Home | Live scan | Editor | B&W page |
 | --- | --- | --- | --- |
-| ![Home](docs/screenshots/home.png) | ![Live scanner](docs/screenshots/scanner.png) | ![Editor](docs/screenshots/editor.png) | ![Archival](docs/screenshots/archival.png) |
+| ![Home](docs/screenshots/home.png) | ![Live scanner](docs/screenshots/scanner.png) | ![Editor](docs/screenshots/editor.png) | ![B&W](docs/screenshots/bw.png) |
 | **Adjust corners** | **Export (OCR double-layer PDF)** | **Done** | **中文界面** |
 | ![Crop editor](docs/screenshots/crop.png) | ![Export sheet](docs/screenshots/export.png) | ![Export done](docs/screenshots/export-done.png) | ![Chinese UI](docs/screenshots/editor-zh.png) |
 
@@ -36,11 +36,11 @@ Capture pages with the camera (or import photos), let the app find the paper edg
 
 ### 🖼️ Document processing
 - **Automatic edge detection & perspective correction** (pure JavaScript CV: a bright low-chroma paper mask → region components → outer-boundary tracing → RANSAC fit of the four page edges → corner intersections → edge-support and inside/outside contrast verification; pages touching or running off the frame are allowed, while inner tables, shadows and plain frames are rejected; a gradient-edge fallback handles non-paper backgrounds).
-- **Text-adaptive crop (switchable)** — after warping, the blank paper margins around the text block are trimmed automatically (local-mean ink detection + row/column projection, long shadow/border lines ignored, conservative padding). Toggle **Text crop** on/off per page; archival filters keep their fixed A4 canvas.
+- **Text-adaptive crop (switchable)** — after warping, the blank paper margins around the text block are trimmed automatically (local-mean ink detection + row/column projection, long shadow/border lines ignored, conservative padding). Toggle **Text crop** on/off per page.
 - **Manual corner fine-tuning** — drag the four corners with a magnifier loupe for pixel-level precision, or tap *Auto detect / Reset*.
 - **Auto-straighten (deskew)** — projection-profile deskew with 0.1° refinement; toggle it on/off per page.
 - **Edge / black-border cleanup** — trims residual dark borders after warping and whitens anti-aliased edge fringes; toggle it on/off per page.
-- **7 page filters**
+- **5 page filters** — every one of them is a single tap away and renders in place, without a blocking progress overlay:
   | Filter | What it does |
   | --- | --- |
   | Original | Perspective fix only |
@@ -48,8 +48,6 @@ Capture pages with the camera (or import photos), let the app find the paper edg
   | Color | Richer saturation for stamps, seals and colour charts |
   | Grayscale | Clean grayscale text, smaller files |
   | B&W | Sauvola adaptive binarization + despeckle |
-  | **Archival** | **A4 · 300 DPI** pipeline: perspective fix → border cleanup → median denoise → illumination normalisation → deskew → contrast stretch → unsharp mask → resample to 3508 px long side |
-  | **Archival B&W** | **A4 · 300 DPI** bilevel: normalise → grayscale → deskew → Sauvola binarization → despeckle → 3508 px |
 - **Rotate 90°**, **remove page**, **reorder/add pages** (continue scanning or import more).
 
 ### 📄 Export
@@ -83,8 +81,7 @@ camera frame / imported photo
         ├─ rotate 90° (if needed)      ├─ trimBlackBorders + whitenBorderResidue
         ├─ illumination normalisation  ├─ Sauvola binarization + despeckle
         ├─ trimToContent (optional)    ← text-adaptive crop of blank margins
-        ├─ estimateSkew + rotate       ├─ median denoise + unsharp mask
-        └─ archival: resample to A4 @ 300 DPI (3508 px long side)
+        ├─ estimateSkew + rotate       ├─ unsharp mask
         │
         ▼
  JPEG (colour/gray) or PNG (bilevel)  ──►  IndexedDB
@@ -99,8 +96,8 @@ camera frame / imported photo
 - **OCR** uses vendored [tesseract.js](https://github.com/naptha/tesseract.js) 5.1.1 + `tessdata_fast` models, loaded lazily from `web/vendor/` (fully offline).
 - **Double-layer PDF**: each page is an image XObject drawn full-bleed; OCR words are placed with a text matrix scaled to their bounding boxes, rendered in text render mode `3` (invisible) with horizontal scaling so selection highlights align with the printed text. A self-contained `ToUnicode` CMap maps the Identity-H glyph IDs of the built-in `STSong-Light` CID font back to UTF-16, which makes both PyMuPDF and pypdf extract the original Chinese/English text.
 
-### "Archival grade" in practice
-The *Archival* filters target A4 output at 300 DPI (3508 px long side) with: automatic straightening, black-border removal, illumination flattening (removes phone shadows and colour cast), median denoising, contrast stretch on percentiles, unsharp masking, and (for archival B&W) Sauvola binarisation with speckle removal. Bilevel pages are embedded in the PDF as Flate-compressed 8-bit grayscale for maximum text fidelity and small files.
+### Output quality in practice
+Every filter shares the same geometric stage — perspective correction, black-border removal, illumination flattening (removes phone shadows and colour cast), deskew, percentile contrast stretch — and differs only in tone finishing: colour keeps saturation for stamps and seals, grayscale and B&W add unsharp masking and (for B&W) Sauvola binarisation with speckle removal. Pages are stored at up to 2600 px on the long side, i.e. roughly 220 DPI for an A4 page that fills the frame, which is comfortably above what a phone screen or a normal print needs. Bilevel pages are embedded in the PDF as Flate-compressed 8-bit grayscale for maximum text fidelity and small files.
 
 ---
 
@@ -143,9 +140,9 @@ Gradle copies `web/` into `android/app/src/main/assets/www` automatically before
 npm test                           # 36 Node unit tests: CV pipeline, quad trust guard, camera-device ranking, zoom stops/slider, PDF writer, ZIP
 npm run e2e                        # Playwright E2E in headless Chromium (see below)
 ```
-- **Unit tests** (`tests/cv.test.mjs`, `tests/pdf.test.mjs`) run the real pipeline on synthetic fixtures (`tests/fixtures/`, generated by `tools/make_samples.py`) and check corner accuracy, skew correction, archival output size, and PDF structure/ZIP CRCs.
+- **Unit tests** (`tests/cv.test.mjs`, `tests/crop-decision.test.mjs`, `tests/pdf.test.mjs`, …) run the real pipeline on synthetic fixtures (`tests/fixtures/`, generated by `tools/make_samples.py`) and check corner accuracy, skew correction, crop-repair decisions, and PDF structure/ZIP CRCs.
 - **PDF verification** — `tools/verify_pdf.py` opens exported PDFs with two independent parsers (PyMuPDF + pypdf) and asserts page count, image layer and that Chinese + English search terms are found with coordinates.
-- **E2E** (`tests/e2e/run_e2e.py`) drives the real app in a 390×844 mobile viewport: imports photos → verifies auto-detection against ground truth and default text-adaptive crop → toggles **Text crop** and **Auto crop** off/on → switches to Archival and checks 3508 px / 300 DPI → drags a corner with the loupe and applies → exports an OCR double-layer PDF (Chinese + English terms searched with PyMuPDF) → exports a ZIP of images → switches UI to Chinese → opens settings → scans through a fake camera video device (live quad, filter presets, zoom chips plus a stepless slider, digital zoom scaling the preview and cropping captures, unsafe zoomed quads falling back to a full frame with the manual-review banner, Auto crop off stopping the timer, auto-capture chip, shutter, Done, multi-page doc). Screenshots in `docs/screenshots/` are produced by this run.
+- **E2E** (`tests/e2e/run_e2e.py`) drives the real app in a 390×844 mobile viewport: imports photos → verifies auto-detection against ground truth and default text-adaptive crop → toggles **Text crop** and **Auto crop** off/on → switches to B&W and checks it renders bilevel without a blocking overlay → drags a corner with the loupe and applies → exports an OCR double-layer PDF (Chinese + English terms searched with PyMuPDF) → exports a ZIP of images → switches UI to Chinese → opens settings → scans through a fake camera video device (live quad, filter presets, zoom chips plus a stepless slider, digital zoom scaling the preview and cropping captures, unsafe zoomed quads falling back to a full frame with the manual-review banner, Auto crop off stopping the timer, auto-capture chip, shutter, Done, multi-page doc). Screenshots in `docs/screenshots/` are produced by this run.
 
 ---
 

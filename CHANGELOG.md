@@ -2,6 +2,61 @@
 
 All notable changes to **Document Scanner** are documented here.
 
+## v2.0.0 — 2026-12-18
+
+Reliability and responsiveness release. The crop path was rebuilt around a single
+decision point, the editor no longer blocks on a spinner for every tap, and the
+two oversized "Archival" filters were removed.
+
+### Fixed
+- **A page that was detected is now always cropped, or explicitly flagged.** The
+  old flow had two independent veto points (capture fusion and the processing
+  step) and a `src.det === null` branch that produced an uncropped full-frame
+  page with `cropSuspect` still `false` — so the user saw a yellow box while the
+  editor opened the whole desk photo with no warning. Cropping decisions now live
+  in one module (`crop-decision.js`): a slightly out-of-frame quad is repaired
+  (clamped, or shrunk towards its centre) instead of being thrown away, the live
+  box the user framed always wins over a conflicting still detection, and a page
+  without a usable quad is always marked for review.
+- **Aspect-ratio mismatch no longer discards the framed box.** When the preview
+  track and the still photo disagree in aspect (16:9 preview, 4:3 sensor, or the
+  reverse), the live quad is mapped through a centre-crop model instead of being
+  rejected by a hard 4 % gate.
+- **Background bleeding into the page.** A pale floor/tile region that merges with
+  the sheet produced a high-confidence paper-region quad running off the frame
+  edge, which cropped away part of the table and kept a wedge of floor. A
+  frame-clipped paper-region quad now defers to a closed contour outline that
+  fits inside the frame, and still photos are detected on the preview grid
+  itself (no resampling, which used to destroy the contour candidate).
+- **B&W despeckle** no longer allocates a JS array per connected component — on a
+  dense table page that allocation dominated the whole filter.
+
+### Changed
+- **No more "processing…" between taps.** Filter and toggle changes paint from
+  memory instead of decoding, re-encoding, writing IndexedDB and re-decoding.
+  The source pixels and the rectified bitmap are cached per page, the first pass
+  renders a small preview immediately and the full-resolution render replaces it
+  a moment later, and taps are queued (coalesced per page) instead of being
+  dropped by a `busy` guard. Chip and meta states update optimistically; the
+  full-screen spinner is replaced by a slim progress bar. The preview is a canvas
+  so no image decode is needed to display a result.
+- **Archival / Archival B&W filters removed** — they only differed by a fixed
+  A4 · 300 DPI resample, which was neither obvious in the UI nor useful on a
+  phone, and their 3508 px output made every filter change slow. Documents saved
+  with an archival filter are migrated to **Auto** and re-processed on open.
+- Removed the now-redundant `quad-guard.js` (superseded by the repair-based crop
+  decision) and the archival badge in the editor meta row.
+- Stored page bitmaps are capped at 2600 px on the long side (≈220 DPI for a
+  full-frame A4 page), which keeps filter changes fast without hurting legibility.
+
+### Tests
+- New `tests/crop-decision.test.mjs`: repair-not-reject for out-of-frame quads,
+  rejection of fully-outside or degenerate quads, still/live agreement and
+  disagreement, single-source use, explicit "no usable quad" reporting.
+- New pipeline test for the rectified input path (cached warp reuse).
+- 38 Node tests pass; Playwright E2E passes (filter switch without a blocking
+  overlay, export, OCR, camera flow).
+
 ## v1.5.1 — 2026-12-18
 
 Still-photo crop fix for dense forms/tables, pale desks and large blank handwritten areas.

@@ -48,6 +48,4 @@ export const FILTER_ICONS = {
   color: 'palette',
   gray: 'contrast',
   bw: 'circleHalf',
-  archival: 'archive',
-  archival_bw: 'shield',
 };

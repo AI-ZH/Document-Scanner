@@ -5,7 +5,6 @@
  *     → perspective warp
  *     → 90° rotation steps
  *     → (enhanced filters) black-border trim
- *     → (archival) resample to 300 DPI A4 long side
  *     → illumination normalization / whitening
  *     → auto-straighten (deskew + auto trim)
  *     → per-filter finishing (tone, denoise, sharpen, Sauvola binarize…)
@@ -33,24 +32,21 @@ import {
   stretchContrast,
   toGrayscaleInPlace,
   unsharpMask,
-  denoiseMedian,
   binarizeSauvola,
   despeckle,
-  resizeToLongSide,
   saturate,
 } from './enhance.js';
 
 export const MAX_SIDE = 4200; // hard cap for memory safety on phones
-export const ARCHIVAL_LONG_SIDE = 3508; // A4 @ 300 DPI
-export const ARCHIVAL_MIN_SPECK = 10;
 
-export const FILTERS = ['original', 'auto', 'color', 'gray', 'bw', 'archival', 'archival_bw'];
-
+export const FILTERS = ['original', 'auto', 'color', 'gray', 'bw'];
+/** Filters stored as 1-bit-ish grayscale (PNG) instead of JPEG. */
 export function isBilevelFilter(f) {
-  return f === 'bw' || f === 'archival_bw';
+  return f === 'bw';
 }
-export function isArchivalFilter(f) {
-  return f === 'archival' || f === 'archival_bw';
+/** Legacy filter names kept only so old documents can be migrated. */
+export function legacyFilterTarget(f) {
+  return f === 'archival' || f === 'archival_bw' ? 'auto' : null;
 }
 
 export function fullQuad(w, h) {
@@ -100,11 +96,19 @@ export async function processPage(source, opts = {}, onStage = noop) {
   // quad must be rotated with it so the output comes out upright. We instead
   // rotate the rectified output afterwards, which is equivalent for 90° steps.
 
-  const maxSide = preview ? 420 : (opts.maxSide ?? MAX_SIDE);
-  const size = quadOutputSize(quad, maxSide);
-  await stage('warp');
-  let raster = warpPerspective(source, quad, size.width, size.height);
-  if (rotation) raster = rotate90(raster, rotation);
+  let raster;
+  if (opts.rectified) {
+    // Caller already warped + rotated (cached between filter changes).
+    raster = { width: source.width, height: source.height, data: new Uint8ClampedArray(source.data) };
+    rotation = 0;
+    quad = fullQuad(raster.width, raster.height);
+  } else {
+    const maxSide = preview ? 420 : (opts.maxSide ?? MAX_SIDE);
+    const size = quadOutputSize(quad, maxSide);
+    await stage('warp');
+    raster = warpPerspective(source, quad, size.width, size.height);
+    if (rotation) raster = rotate90(raster, rotation);
+  }
 
   const meta = {
     filter,
@@ -115,10 +119,9 @@ export async function processPage(source, opts = {}, onStage = noop) {
     quad: quad.map((p) => ({ x: Math.round(p.x), y: Math.round(p.y) })),
   };
 
-  // Text-adaptive crop: trim empty paper margins around the content. Archival
-  // filters keep their fixed A4 · 300 DPI output contract, so they opt out.
+  // Text-adaptive crop: trim empty paper margins around the content.
   const maybeTextCrop = async () => {
-    if (!opts.textCrop || isArchivalFilter(filter)) return;
+    if (!opts.textCrop) return;
     const tr = trimToContent(raster, typeof opts.textCrop === 'object' ? opts.textCrop : {});
     if (tr.trimmed) {
       raster = tr.raster;
@@ -139,12 +142,6 @@ export async function processPage(source, opts = {}, onStage = noop) {
     const whitened = whitenBorderResidue(raster);
     meta.trimmed = raster.width * raster.height < before * 0.999 || whitened > 0;
     await stage('trim');
-  }
-
-  // --- Archival filters output at 300 DPI (A4 long side = 3508 px) ---------
-  if (!preview && isArchivalFilter(filter)) {
-    raster = resizeToLongSide(raster, ARCHIVAL_LONG_SIDE, true);
-    await stage('scale');
   }
 
   const autoDeskew = opts.autoDeskew !== false;
@@ -190,26 +187,6 @@ export async function processPage(source, opts = {}, onStage = noop) {
       await stage('binarize');
       const longSide = Math.max(raster.width, raster.height);
       despeckle(raster, Math.max(3, Math.round(6 * Math.pow(longSide / 2480, 2))));
-      break;
-    }
-    case 'archival': {
-      normalizeIllumination(raster, { strength: 1, whiteBalance: true });
-      await finishStraighten();
-      denoiseMedian(raster, 1);
-      stretchContrast(raster, 0.004, 0.997);
-      unsharpMask(raster, 0.55);
-      if (!preview) raster = resizeToLongSide(raster, ARCHIVAL_LONG_SIDE, true); // re-pin to exactly 3508 after straighten trims
-      await stage('enhance');
-      break;
-    }
-    case 'archival_bw': {
-      normalizeIllumination(raster, { strength: 1, whiteBalance: false });
-      toGrayscaleInPlace(raster);
-      await finishStraighten();
-      binarizeSauvola(raster, { k: 0.2 });
-      await stage('binarize');
-      despeckle(raster, ARCHIVAL_MIN_SPECK);
-      if (!preview) raster = resizeToLongSide(raster, ARCHIVAL_LONG_SIDE, true); // re-pin to exactly 3508 after straighten trims
       break;
     }
     default:

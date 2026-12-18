@@ -14,7 +14,7 @@ const det = detectQuad(src);
 const tDet = performance.now() - t0;
 console.log(`[${name}] detect ${tDet.toFixed(1)}ms conf=${det.confidence.toFixed(2)} src=${det.source} area=${det.areaRatio.toFixed(3)} quad=${det.quad.map(p => `(${p.x.toFixed(0)},${p.y.toFixed(0)})`).join(' ')}`);
 
-const filters = process.argv[6] ? process.argv[6].split(',') : ['original', 'auto', 'color', 'gray', 'bw', 'archival', 'archival_bw'];
+const filters = process.argv[6] ? process.argv[6].split(',') : ['original', 'auto', 'color', 'gray', 'bw'];
 for (const filter of filters) {
   const t = performance.now();
   const res = await processPage(src, { quad: det.quad, filter, autoDeskew: true });

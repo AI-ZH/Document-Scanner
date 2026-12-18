@@ -217,24 +217,38 @@ export function binarizeSauvola(raster, opts = {}) {
  * Remove small dark speckles from a bilevel raster (dust, JPEG noise).
  * @returns {number} number of removed pixels
  */
+let speckBuf = new Int32Array(0);
+let speckStack = new Int32Array(0);
+
+/**
+ * Remove isolated dark specks from a bilevel page.
+ *
+ * Connected components are flood filled on the ink mask. Component pixels go
+ * into a reused typed buffer rather than a fresh JS array per component: a
+ * dense table page has tens of thousands of glyphs and the per-component
+ * allocation was the dominant cost of the whole B&W filter.
+ */
 export function despeckle(raster, minArea = 8) {
   const { width: w, height: h, data } = raster;
   const n = w * h;
   const ink = new Uint8Array(n);
   for (let i = 0, p = 0; i < n; i++, p += 4) ink[i] = data[p] < 128 ? 1 : 0;
   const seen = new Uint8Array(n);
-  const stack = new Int32Array(n);
-  const comp = new Int32Array(4096);
+  if (speckStack.length < n) speckStack = new Int32Array(n);
+  if (speckBuf.length < minArea) speckBuf = new Int32Array(Math.max(16, minArea));
+  const stack = speckStack;
+  const buf = speckBuf;
   let removed = 0;
+
   for (let i = 0; i < n; i++) {
     if (!ink[i] || seen[i]) continue;
     let sp = 0, cn = 0;
     stack[sp++] = i;
     seen[i] = 1;
-    const pixels = [];
     while (sp > 0) {
       const p = stack[--sp];
-      pixels.push(p);
+      if (cn < minArea) buf[cn] = p; // only specks need their pixels back
+      cn++;
       const px = p % w, py = (p - px) / w;
       const y0 = py > 0 ? py - 1 : 0, y1 = py < h - 1 ? py + 1 : h - 1;
       const x0 = px > 0 ? px - 1 : 0, x1 = px < w - 1 ? px + 1 : w - 1;
@@ -245,16 +259,14 @@ export function despeckle(raster, minArea = 8) {
           if (ink[q] && !seen[q]) { seen[q] = 1; stack[sp++] = q; }
         }
       }
-      cn++;
     }
-    if (cn < minArea) {
-      for (const p of pixels) {
-        data[p * 4] = 255; data[p * 4 + 1] = 255; data[p * 4 + 2] = 255;
-      }
-      removed += cn;
+    if (cn >= minArea) continue;
+    for (let k = 0; k < cn; k++) {
+      const p = buf[k] * 4;
+      data[p] = 255; data[p + 1] = 255; data[p + 2] = 255;
     }
+    removed += cn;
   }
-  void comp;
   return removed;
 }
 

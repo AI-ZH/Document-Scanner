@@ -6,10 +6,13 @@ import { t, setLang, getLang, resolveLang, filterName, filterDesc } from './core
 import { store } from './core/store.js';
 import {
   uid, fmtBytes, formatDateTime, defaultDocTitle, sanitizeFilename, escapeHtml, decodeImage, nextFrame,
+  rasterToCanvas,
 } from './core/util.js';
 import { FILTERS, fullQuad } from './cv/pipeline.js';
-import { createPageFromPhoto, detectPageCorners, processStoredPage, drawToCanvas } from './core/processor.js';
-import { evaluateQuad, quadMaxDeviation, isMarginalQuad } from './core/quad-guard.js';
+import {
+  createPageFromPhoto, detectPageCorners, processStoredPage, drawToCanvas,
+} from './core/processor.js';
+import { decideCrop } from './core/crop-decision.js';
 import { icon, FILTER_ICONS } from './ui/icons.js';
 import { toast, openSheet, confirmDialog, promptDialog } from './ui/dom.js';
 import { CameraScanner } from './ui/camera.js';
@@ -19,7 +22,7 @@ import { exportPdf, exportImages } from './export/exporter.js';
 
 /* ------------------------------------------------------------------ state */
 
-const APP_VERSION = '1.5.1';
+const APP_VERSION = '2.0.0';
 const LS_SETTINGS = 'ds.settings';
 const STAGE_TEXT = {
   warp: 'stageWarp', trim: 'stageTrim', enhance: 'stageEnhance',
@@ -38,7 +41,6 @@ const state = {
   camera: null,
   crop: null,
   cropSrcCanvas: null,
-  previewUrl: null,
   busy: false,
   routeSeq: 0,
 };
@@ -120,15 +122,42 @@ const QUAD_GUARD_OPTS = {
 };
 
 /**
- * Decode a photo, store the original, detect corners and append a page to doc.
- * `hint` is the live quad tracked by the camera preview, already mapped into
- * the captured blob's pixel space by the scanner. What the user saw inside the
- * yellow box is the primary crop; the still-image detector only overrides it
- * when it agrees (then its sub-pixel accuracy is used as a refinement).
+ * Map a live-preview quad into the captured photo's pixel space.
  *
- * Any geometrically unsafe / stale / strongly conflicting result degrades to
- * a conservative full-frame page with `cropSuspect` set, so the editor prompts
- * for a manual crop instead of showing a wildly warped image.
+ * The preview track and the still photo do not always share an aspect ratio
+ * (a 16:9 preview of a 4:3 sensor, for example). In that case the preview is a
+ * centre crop of the photo, so we scale uniformly and offset, instead of
+ * throwing the user's box away — that hard aspect gate was one of the reasons a
+ * clearly framed page ended up uncropped.
+ * @returns {Array<{x:number,y:number}>|null}
+ */
+function mapHintQuad(quad, vw, vh, W, H) {
+  if (!(vw > 0 && vh > 0 && W > 0 && H > 0)) return null;
+  const srcAspect = W / H, vidAspect = vw / vh;
+  if (Math.abs(srcAspect - vidAspect) / vidAspect < 0.04) {
+    const kx = W / vw, ky = H / vh;
+    return quad.map((p) => ({ x: p.x * kx, y: p.y * ky }));
+  }
+  if (srcAspect > vidAspect) {
+    // Preview is narrower than the photo: full height, centred horizontally.
+    const k = H / vh;
+    const viewW = vh * vidAspect;
+    const x0 = (W - viewW) / 2;
+    return quad.map((p) => ({ x: x0 + p.x * k, y: p.y * k }));
+  }
+  // Preview is wider than the photo: full width, centred vertically.
+  const k = W / vw;
+  const viewH = vw / vidAspect;
+  const y0 = (H - viewH) / 2;
+  return quad.map((p) => ({ x: p.x * k, y: y0 + p.y * k }));
+}
+
+/**
+ * Decode a photo, store the original, detect corners and append a page to doc.
+ * `hint` is the live quad the camera preview tracked. The live box the user
+ * framed is the primary crop; still-image detection refines it only when the
+ * two agree. Anything unusable is flagged (`cropSuspect`) rather than silently
+ * falling back to the whole photo.
  */
 async function addPhotoToDoc(doc, blob, hint = null) {
   const autoCrop = state.settings.camAutoCrop !== false;
@@ -141,71 +170,39 @@ async function addPhotoToDoc(doc, blob, hint = null) {
   });
   if (autoCrop) {
     const W = page.srcW, H = page.srcH;
-    const rawStill = page.detected && page.corners && page.corners.length === 4 ? page.corners : null;
-    const stillConf = page.detConfidence || 0;
-    const stillEval = rawStill
-      ? evaluateQuad(rawStill, W, H, { ...QUAD_GUARD_OPTS, slackX: 0.15, slackY: 0.15 })
+    const still = page.detected && page.corners
+      ? { quad: page.corners, confidence: page.detConfidence || 0 }
       : null;
-
-    let hintEval = null;
+    // The live box is what the user framed; a stale or wildly different still
+    // quad must not silently replace it.
+    let live = null;
     if (hint && hint.quad && hint.quad.length === 4 && hint.videoW > 0 && hint.videoH > 0) {
-      const srcAspect = W / H;
-      const vidAspect = hint.videoW / hint.videoH;
       const ageOk = !Number.isFinite(hint.ageMs) || hint.ageMs <= HINT_MAX_AGE_MS;
-      if (ageOk && Math.abs(srcAspect - vidAspect) / vidAspect < 0.04) {
-        const kx = W / hint.videoW, ky = H / hint.videoH;
-        const mapped = hint.quad.map((p) => ({ x: Math.round(p.x * kx), y: Math.round(p.y * ky) }));
-        hintEval = evaluateQuad(mapped, W, H, QUAD_GUARD_OPTS);
-        if (!hintEval.ok) hintEval = null;
+      if (ageOk) {
+        const mapped = mapHintQuad(hint.quad, hint.videoW, hint.videoH, W, H);
+        if (mapped) live = { quad: mapped, confidence: hint.confidence || 0 };
       }
     }
 
-    let use = null;
-    let suspect = false;
-    const reasons = [];
-
-    if (hintEval && stillEval && stillEval.ok) {
-      const hintQ = hintEval.quad;
-      const stillQ = stillEval.quad;
-      const dev = quadMaxDeviation(stillQ, hintQ, W, H);
-      // Agreeing still detection is a refinement of the live quad; a wildly
-      // different still quad is ignored — the live box is what the user framed.
-      if (dev <= 0.045 || (stillConf >= 0.85 && dev <= 0.08)) {
-        use = stillQ;
-      } else {
-        use = hintQ;
-        if (dev > 0.08) { suspect = true; reasons.push('live-still-disagreement'); }
-      }
-      if (isMarginalQuad(hintEval, hint.confidence || 0)
-          || isMarginalQuad(stillEval, stillConf)) suspect = true;
-    } else if (hintEval) {
-      use = hintEval.quad;
-      if (isMarginalQuad(hintEval, hint.confidence || 0)) suspect = true;
-      if (stillEval && !stillEval.ok) reasons.push(`still:${stillEval.reasons.join('|')}`);
-    } else if (stillEval && stillEval.ok) {
-      use = stillEval.quad;
-      if (isMarginalQuad(stillEval, stillConf)) suspect = true;
-      if (hint) reasons.push('live-untrusted-or-stale');
-    } else {
-      reasons.push('no-valid-quad');
-      if (hintEval === null && hint) reasons.push('hint-rejected');
-      if (stillEval && !stillEval.ok) reasons.push(`still:${stillEval.reasons.join('|')}`);
-    }
-
-    if (use) {
-      page.corners = use;
+    const decision = decideCrop({ still, live, width: W, height: H });
+    if (decision.quad) {
+      page.corners = decision.quad;
       page.detected = true;
       page.cornersManual = false;
-      page.cropSuspect = suspect;
-      page.cropGuardReasons = reasons;
+      page.cropSource = decision.source;
+      page.cropSuspect = decision.suspect;
+      page.cropGuardReasons = decision.reasons;
     } else {
-      // Keep the full photo rather than applying an unsafe perspective warp.
       page.corners = null;
       page.detected = false;
       page.cornersManual = false;
+      page.cropSource = 'none';
       page.cropSuspect = true;
-      page.cropGuardReasons = reasons;
+      page.cropGuardReasons = decision.reasons;
     }
+  } else {
+    page.cropSuspect = false;
+    page.cropSource = 'none';
   }
   const origBlob = page._sourceBlob;
   delete page._sourceBlob;
@@ -236,7 +233,6 @@ function cleanupView() {
   if (state.camera) { try { state.camera.destroy(); } catch { /* ignore */ } state.camera = null; }
   if (state.crop) { try { state.crop.destroy(); } catch { /* ignore */ } state.crop = null; }
   state.cropSrcCanvas = null;
-  if (state.previewUrl) { try { URL.revokeObjectURL(state.previewUrl); } catch { /* ignore */ } state.previewUrl = null; }
 }
 
 async function handleRoute() {
@@ -440,8 +436,6 @@ async function renderScan(seq = state.routeSeq) {
 
 /* ----------------------------------------------------------------- editor */
 
-function isArchival(f) { return f === 'archival' || f === 'archival_bw'; }
-
 function editorHtml(doc, idx) {
   const page = doc.pages[idx];
   const n = doc.pages.length;
@@ -458,7 +452,6 @@ function editorHtml(doc, idx) {
   const borderOn = page.trimBorder !== false;
   const autoCropOn = page.autoCrop !== false;
   const textCropOn = page.textCrop !== false;
-  const showTextCrop = !isArchival(page.filter);
   const cropReview = autoCropOn && page.cropSuspect;
   const hasQuad = page.corners && page.corners.length === 4;
   const cropReviewText = hasQuad ? t('editorCropSuspect') : t('editorCropMissing');
@@ -475,7 +468,6 @@ function editorHtml(doc, idx) {
         <div class="editor-meta">
           <span class="pill">${escapeHtml(t('editorPages', { i: idx + 1, n }))}</span>
           ${page.outW ? `<span class="meta-text">${escapeHtml(t('dpiLabel', { w: page.outW, h: page.outH, dpi: Math.round(page.dpi || 0) }))}</span>` : ''}
-          ${isArchival(page.filter) ? `<span class="meta-tag">${icon('archive', 12)}${escapeHtml(t('filterArchivalTag'))}</span>` : ''}
         </div>
         ${cropReview ? `
         <button class="crop-review-bar" data-act="editor-crop" type="button">
@@ -484,7 +476,8 @@ function editorHtml(doc, idx) {
           ${icon('chevronRight', 20)}
         </button>` : ''}
         <div class="preview-wrap">
-          <img class="preview-img" alt="" draggable="false">
+          <canvas class="preview-img" role="img"></canvas>
+          <div class="preview-progress" role="progressbar" aria-hidden="true"><i></i></div>
           <div class="preview-busy" hidden><span class="spinner"></span><span class="preview-busy-text">${escapeHtml(t('loading'))}</span></div>
         </div>
         <div class="filter-strip" role="tablist">${filters}</div>
@@ -492,7 +485,7 @@ function editorHtml(doc, idx) {
         <div class="action-row">
           <button class="act-chip ${cropReview ? 'needs-review' : ''}" data-act="editor-crop">${icon('crop', 18)}<span>${escapeHtml(t('editorAdjust'))}</span></button>
           <button class="act-chip toggle ${autoCropOn ? 'on' : ''}" data-act="editor-autocrop" aria-pressed="${autoCropOn}">${icon('scanLine', 18)}<span>${escapeHtml(t('editorAutoCrop'))}</span></button>
-          ${showTextCrop ? `<button class="act-chip toggle ${textCropOn ? 'on' : ''}" data-act="editor-textcrop" aria-pressed="${textCropOn}" title="${escapeHtml(t('editorTextCropHint'))}">${icon('fileText', 18)}<span>${escapeHtml(t('editorTextCrop'))}</span></button>` : ''}
+          <button class="act-chip toggle ${textCropOn ? 'on' : ''}" data-act="editor-textcrop" aria-pressed="${textCropOn}" title="${escapeHtml(t('editorTextCropHint'))}">${icon('fileText', 18)}<span>${escapeHtml(t('editorTextCrop'))}</span></button>
           <button class="act-chip" data-act="editor-rotate">${icon('rotateCw', 18)}<span>${escapeHtml(t('editorRotate'))}</span></button>
           <button class="act-chip toggle ${deskewOn ? 'on' : ''}" data-act="editor-deskew" aria-pressed="${deskewOn}">${icon('auto', 18)}<span>${escapeHtml(t('editorDeskew'))}</span></button>
           <button class="act-chip toggle ${borderOn ? 'on' : ''}" data-act="editor-border" aria-pressed="${borderOn}">${icon('layers', 18)}<span>${escapeHtml(t('editorBorder'))}</span></button>
@@ -519,16 +512,50 @@ function setEditorBusyText(text) {
   if (el) el.textContent = text;
 }
 
+/** Draw a freshly processed raster straight into the preview canvas. */
+function drawRasterToPreview(raster) {
+  const cv = document.querySelector('#app .preview-img');
+  if (!cv || !raster) return;
+  const k = Math.min(1, 1600 / Math.max(raster.width, raster.height));
+  const w = Math.max(1, Math.round(raster.width * k));
+  const h = Math.max(1, Math.round(raster.height * k));
+  const full = rasterToCanvas(raster);
+  cv.width = w; cv.height = h;
+  const ctx = cv.getContext('2d');
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(full, 0, 0, w, h);
+  full.width = 0; full.height = 0;
+}
+
+/**
+ * Load the stored page bitmap into the preview.
+ *
+ * The image is decoded before being drawn, so the preview never blanks out
+ * between filter changes (that white flash made the editor feel slow).
+ */
 async function setPreview(doc, page) {
-  const img = document.querySelector('#app .preview-img');
-  if (!img) return;
+  const cv = document.querySelector('#app .preview-img');
+  if (!cv) return;
   let blob = null;
   try { blob = await store.getBlob(store.blobKey(doc.id, page.id, 'proc')); } catch { blob = null; }
   if (!blob) return;
-  if (state.previewUrl) { try { URL.revokeObjectURL(state.previewUrl); } catch { /* ignore */ } }
-  state.previewUrl = URL.createObjectURL(blob);
+  let bmp = null;
+  try { bmp = await decodeImage(blob); } catch { return; }
   const cur = document.querySelector('#app .preview-img');
-  if (cur && state.doc === doc && doc.pages[state.pageIndex] === page) cur.src = state.previewUrl;
+  if (!cur || state.doc !== doc || doc.pages[state.pageIndex] !== page) {
+    if (bmp.close) bmp.close();
+    return;
+  }
+  const k = Math.min(1, 1600 / Math.max(bmp.width, bmp.height));
+  const w = Math.max(1, Math.round(bmp.width * k));
+  const h = Math.max(1, Math.round(bmp.height * k));
+  cur.width = w; cur.height = h;
+  const ctx = cur.getContext('2d');
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(bmp, 0, 0, w, h);
+  if (bmp.close) bmp.close();
 }
 
 function refreshEditor() {
@@ -537,6 +564,129 @@ function refreshEditor() {
   state.pageIndex = Math.max(0, Math.min(doc.pages.length - 1, state.pageIndex));
   appRoot().innerHTML = editorHtml(doc, state.pageIndex);
   setPreview(doc, doc.pages[state.pageIndex]);
+}
+
+/**
+ * Reflect the current page state in the already-rendered editor without
+ * rebuilding it: chip states, description, size line and the crop prompt all
+ * update immediately, so a tap feels acknowledged even before the bitmap is
+ * re-rendered.
+ */
+function syncEditorControls(page) {
+  if (!page || !state.doc) return;
+  const root = appRoot();
+  const chips = root.querySelectorAll('.filter-chip');
+  chips.forEach((chip) => {
+    const on = chip.dataset.filter === page.filter;
+    chip.classList.toggle('on', on);
+    chip.setAttribute('aria-selected', String(on));
+  });
+  const desc = root.querySelector('.filter-desc');
+  if (desc) desc.textContent = filterDesc(page.filter);
+
+  const toggle = (act, on) => {
+    const el = root.querySelector(`.act-chip[data-act="${act}"]`);
+    if (el) { el.classList.toggle('on', !!on); el.setAttribute('aria-pressed', String(!!on)); }
+  };
+  toggle('editor-autocrop', page.autoCrop !== false);
+  toggle('editor-textcrop', page.textCrop !== false);
+  toggle('editor-deskew', page.autoDeskew !== false);
+  toggle('editor-border', page.trimBorder !== false);
+
+  const meta = root.querySelector('.editor-meta .meta-text');
+  if (meta) {
+    meta.textContent = page.outW
+      ? t('dpiLabel', { w: page.outW, h: page.outH, dpi: Math.round(page.dpi || 0) })
+      : '';
+    meta.hidden = !page.outW;
+  }
+
+  const needsReview = page.autoCrop !== false && !!page.cropSuspect;
+  const cropChip = root.querySelector('.act-chip[data-act="editor-crop"]');
+  if (cropChip) cropChip.classList.toggle('needs-review', needsReview);
+  const bar = root.querySelector('.crop-review-bar');
+  if (needsReview && !bar) {
+    const wrap = root.querySelector('.preview-wrap');
+    if (wrap) {
+      const b = document.createElement('button');
+      b.className = 'crop-review-bar';
+      b.type = 'button';
+      b.dataset.act = 'editor-crop';
+      const hasQuad = page.corners && page.corners.length === 4;
+      b.innerHTML = `<span class="crop-review-ic">${icon('crop', 18)}</span>`
+        + `<span class="crop-review-text"><b>${escapeHtml(t('editorCropReviewTitle'))}</b>`
+        + `<small>${escapeHtml(hasQuad ? t('editorCropSuspect') : t('editorCropMissing'))}</small></span>`
+        + icon('chevronRight', 20);
+      wrap.parentNode.insertBefore(b, wrap);
+    }
+  } else if (!needsReview && bar) {
+    bar.remove();
+  }
+}
+
+/* Reprocessing queue: taps are coalesced per page instead of being dropped,
+   and the whole editor is never blocked while a bitmap is being rebuilt. */
+const reprocessQueue = new Map();
+let reprocessRunning = false;
+
+function scheduleReprocess(doc, page) {
+  if (!doc || !page) return;
+  reprocessQueue.set(`${doc.id}:${page.id}`, { doc, page });
+  if (!reprocessRunning) runReprocessQueue();
+}
+
+async function runReprocessQueue() {
+  if (reprocessRunning) return;
+  reprocessRunning = true;
+  setReprocessing(true);
+  try {
+    while (reprocessQueue.size) {
+      const [key, job] = reprocessQueue.entries().next().value;
+      reprocessQueue.delete(key);
+      try {
+        const paint = (raster) => {
+          if (state.view === 'editor' && state.doc === job.doc && job.doc.pages[state.pageIndex] === job.page) {
+            drawRasterToPreview(raster);
+          }
+        };
+        // Two passes: a small one paints the preview immediately (~1/5 of the
+        // pixels), then the full-resolution render replaces it and is stored.
+        const snap = {};
+        for (const k of ['outW', 'outH', 'dpi', 'skew', 'textTrimmed', 'bilevel', 'cropped',
+          'cropSource', 'thumb', 'processedAt', 'bytes', '_type']) snap[k] = job.page[k];
+        await processStoredPage(job.doc, job.page, { maxSide: 820, store: false, onRaster: paint });
+        Object.assign(job.page, snap);
+        if (reprocessQueue.has(key)) continue; // a newer tap landed: skip the slow pass
+        await processStoredPage(job.doc, job.page, { onRaster: paint });
+        syncDocCover(job.doc);
+        await store.putDoc(job.doc);
+      } catch (e) {
+        console.warn('[reprocess]', e);
+        toast(t('errProcessing', { msg: (e && e.message) || String(e) }));
+      }
+      if (state.view === 'editor' && state.doc === job.doc) syncEditorControls(job.page);
+    }
+  } finally {
+    reprocessRunning = false;
+    setReprocessing(false);
+  }
+}
+
+function setReprocessing(on) {
+  const el = document.querySelector('#app .preview-progress');
+  if (el) el.classList.toggle('on', !!on);
+  const wrap = document.querySelector('#app .preview-wrap');
+  if (wrap) wrap.classList.toggle('is-busy', !!on);
+}
+
+/** Apply a page edit and refresh the preview without blocking the UI. */
+function reprocessCurrent() {
+  const doc = state.doc;
+  if (!doc) return;
+  const page = doc.pages[state.pageIndex];
+  if (!page) return;
+  syncEditorControls(page);
+  scheduleReprocess(doc, page);
 }
 
 async function processPending(doc) {
@@ -569,46 +719,30 @@ async function renderEditorRoute(docId, seq = state.routeSeq) {
   if (!doc || !doc.pages.length) { goHome(); return; }
   state.doc = doc;
   state.pageIndex = Math.max(0, Math.min(doc.pages.length - 1, state.pageIndex));
-  let guardChanged = false;
-  for (const p of doc.pages) {
-    if (p.autoCrop === false || p.cornersManual || !p.corners || p.corners.length !== 4 || !(p.srcW > 1)) continue;
-    const ev = evaluateQuad(p.corners, p.srcW, p.srcH, {
-      slackX: 0.18, slackY: 0.18, minAreaRatio: 0.02, minSideDiagRatio: 0.06,
-    });
-    if (!ev.ok && !p.cropSuspect) {
-      p.cropSuspect = true;
-      p.cropGuardReasons = ev.reasons;
-      guardChanged = true;
-    }
-  }
-  if (guardChanged) { try { await store.putDoc(doc); } catch (e) { console.warn('[guard migrate]', e); } }
+  const migrated = migrateDoc(doc);
+  if (migrated) { try { await store.putDoc(doc); } catch (e) { console.warn('[migrate]', e); } }
   if (seq !== state.routeSeq) return;
   refreshEditor();
   const processed = await processPending(doc);
   if (seq !== state.routeSeq) return;
-  if (processed) { setEditorBusy(false); refreshEditor(); }
+  if (processed) { setEditorBusy(false); syncEditorControls(doc.pages[state.pageIndex]); await setPreview(doc, doc.pages[state.pageIndex]); }
 }
 
-async function reprocessCurrent() {
-  const doc = state.doc;
-  if (!doc) return;
-  const page = doc.pages[state.pageIndex];
-  if (!page) return;
-  state.busy = true;
-  setEditorBusy(true, t('loading'));
-  await nextFrame();
-  try {
-    await processStoredPage(doc, page, {
-      onStage: (stage) => { if (STAGE_TEXT[stage]) setEditorBusyText(t(STAGE_TEXT[stage])); },
-    });
-    syncDocCover(doc);
-    await store.putDoc(doc);
-  } catch (e) {
-    console.warn('[reprocess]', e);
-    toast(t('errProcessing', { msg: (e && e.message) || String(e) }));
+/**
+ * Bring older documents up to the current data model: retired filters map to
+ * `auto`, and a page that asked for auto-crop but has no corners is flagged so
+ * the editor offers to fix it instead of pretending everything is fine.
+ */
+function migrateDoc(doc) {
+  let changed = false;
+  for (const p of doc.pages) {
+    if (p.filter === 'archival' || p.filter === 'archival_bw') { p.filter = 'auto'; p.processedAt = 0; changed = true; }
+    if (p.autoCrop !== false && p.outW && p.processedAt && !p.corners) {
+      if (!p.cropSuspect) { p.cropSuspect = true; changed = true; }
+      if (!p.cropGuardReasons || !p.cropGuardReasons.length) { p.cropGuardReasons = ['no-usable-quad']; changed = true; }
+    }
   }
-  state.busy = false;
-  if (state.view === 'editor' && state.doc === doc) refreshEditor();
+  return changed;
 }
 
 async function deleteCurrentPage() {
@@ -1144,8 +1278,7 @@ async function onAppClick(e) {
     if (!doc) return;
     const page = doc.pages[state.pageIndex];
     if (act === 'editor-back') { state.doc = null; goHome(); return; }
-    if (act === 'editor-export') { openExportSheet(); return; }
-    if (state.busy) return;
+    if (act === 'editor-export') { if (state.busy) return; openExportSheet(); return; }
     if (act === 'editor-rename') {
       const v = await promptDialog({ title: t('rename'), value: doc.title || '', placeholder: t('editorTitleDefault'), confirmLabel: t('save') });
       if (v && v !== doc.title) {
@@ -1169,58 +1302,57 @@ async function onAppClick(e) {
       const f = el.dataset.filter;
       if (!f || f === page.filter) return;
       page.filter = f;
-      await reprocessCurrent();
+      reprocessCurrent();
       return;
     }
     if (act === 'editor-rotate') {
       page.rotation = ((page.rotation || 0) + 1) % 4;
-      await reprocessCurrent();
+      reprocessCurrent();
       return;
     }
     if (act === 'editor-autocrop') {
       const turnOn = !(page.autoCrop !== false);
       if (turnOn && (!page.corners || page.corners.length !== 4)) {
         // No corners stored yet: look for the page edges on the original now.
-        state.busy = true;
-        setEditorBusy(true, t('editorAnalyzing'));
+        setReprocessing(true);
         await nextFrame();
         let det = null;
         try {
           const orig = await store.getBlob(store.blobKey(doc.id, page.id, 'orig'));
           if (orig) det = await detectPageCorners(page, orig);
         } catch (e) { console.warn('[detect]', e); }
-        state.busy = false;
+        setReprocessing(false);
         if (det && det.confidence > 0.25 && det.source && det.source !== 'full') {
           page.corners = det.quad.map((p) => ({ x: Math.round(p.x), y: Math.round(p.y) }));
           page.detected = true;
           page.autoCrop = true;
           page.cornersManual = false;
+          page.cropSource = 'still';
           page.cropSuspect = !!det.marginal;
           page.cropGuardReasons = [];
         } else {
-          setEditorBusy(false);
           toast(t('editorNoDetect'));
           return;
         }
       } else {
         page.autoCrop = turnOn;
       }
-      await reprocessCurrent();
+      reprocessCurrent();
       return;
     }
     if (act === 'editor-textcrop') {
       page.textCrop = !(page.textCrop !== false);
-      await reprocessCurrent();
+      reprocessCurrent();
       return;
     }
     if (act === 'editor-deskew') {
       page.autoDeskew = !(page.autoDeskew !== false);
-      await reprocessCurrent();
+      reprocessCurrent();
       return;
     }
     if (act === 'editor-border') {
       page.trimBorder = !(page.trimBorder !== false);
-      await reprocessCurrent();
+      reprocessCurrent();
       return;
     }
     if (act === 'editor-delete') { await deleteCurrentPage(); return; }

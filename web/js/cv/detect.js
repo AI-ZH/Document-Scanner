@@ -539,12 +539,21 @@ function pointsToQuad(pts, w, h) {
 /** True when at least two corners sit on the frame border (the shape is the
  *  frame / background boundary, not a page lying inside the viewfinder). */
 function touchesFrame(quad, w, h) {
+  return frameContactCount(quad, w, h) >= 2;
+}
+
+/**
+ * How many corners sit on the frame border. One contact usually means the
+ * detected region was truncated by the viewfinder (a pale floor tile merging
+ * with the sheet), which makes the quad unreliable even when it looks sane.
+ */
+function frameContactCount(quad, w, h) {
   const mx = w * 0.015, my = h * 0.015;
   let n = 0;
   for (const p of quad) {
     if (p.x <= mx || p.x >= w - 1 - mx || p.y <= my || p.y >= h - 1 - my) n++;
   }
-  return n >= 2;
+  return n;
 }
 
 function quadAspectOk(quad) {
@@ -1098,7 +1107,10 @@ function brightCandidate(S, w, h, opts, compsOut) {
     const conf = 0.58 * step + 0.30 * cConf + 0.12 * Math.min(1, areaRatio / 0.4);
     if (conf < minConf) continue;
     if (!best || conf > best.conf) {
-      best = { quad, conf, areaRatio, method: 'bright', support: step, fill };
+      best = {
+        quad, conf, areaRatio, method: 'bright', support: step, fill,
+        clipped: frameContactCount(quad, w, h) >= 1,
+      };
     }
   }
 
@@ -1120,7 +1132,9 @@ function brightCandidate(S, w, h, opts, compsOut) {
               const fill = Math.min(1, comp.count / Math.max(1, comp.bboxArea));
               let conf = 0.52 + 0.26 * Math.min(1, contrast.diff / 70) + 0.14 * fill + 0.08 * support;
               if (method === 'rect') conf *= 0.9;
-              if (conf >= minConf) best = { quad, conf, areaRatio, method: 'bright', support };
+              if (conf >= minConf) {
+                best = { quad, conf, areaRatio, method: 'bright', support, clipped: frameContactCount(quad, w, h) >= 1 };
+              }
             }
           }
         }
@@ -1148,26 +1162,46 @@ export function detectQuad(raster, opts = {}) {
 
   const comps = [];
   let best = null;
+  let edgeBest = null;
 
   // Strategy 2 first — paper region (mask + RANSAC straight sides). Slower
   // per frame but far more robust: textured wooden desks, pale tables,
   // shadows and sheets that run past the viewfinder edge.
+  let brightBest = null;
   if (opts.bright !== false) {
-    try { best = brightCandidate(S, w, h, opts, comps); } catch (e) { best = null; }
+    try { brightBest = brightCandidate(S, w, h, opts, comps); } catch (e) { brightBest = null; }
   }
+  best = brightBest;
 
   // Strategy 1 — gradient edges. Sub-pixel accurate; only needed when the
   // paper-region strategy is missing or not confident (saves CPU on the
   // common case, which keeps a phone from heating up during live scanning).
-  if (!best || best.conf < 0.6) {
+  // A paper-region quad that touches the frame border is often a pale
+  // background (floor, table top) merged with the sheet, so ask the contour
+  // strategy as well and let a properly closed page outline win.
+  if (!best || best.conf < 0.6 || best.clipped) {
     try {
-      const g = gradientCandidate(S, w, h, opts, comps);
-      if (g && (!best || g.conf > best.conf)) best = g;
+      const g = edgeBest = gradientCandidate(S, w, h, opts, comps);
+      if (g) {
+        const gClipped = frameContactCount(g.quad, w, h) >= 1;
+        if (!best) best = g;
+        // A closed outline that fits inside the frame beats a region that was
+        // truncated by the frame edge: the truncated region is usually the
+        // background bleeding into the page.
+        else if (best.clipped && !gClipped) best = g;
+        else if (!best.clipped && gClipped) { if (g.conf > best.conf + 0.1) best = g; }
+        else if (g.conf > best.conf) best = g;
+      }
     } catch (e) { /* keep the paper-region candidate */ }
   }
 
   if (!best) return fullFrame(sw, sh);
-  return toSource(best, scale, sw, sh);
+  const res = toSource(best, scale, sw, sh);
+  if (opts.explain) {
+    // Debug aid (tests / tuning): expose the competing candidates.
+    res.explain = { bright: brightBest && { conf: brightBest.conf, quad: brightBest.quad, clipped: !!brightBest.clipped }, edge: edgeBest && { conf: edgeBest.conf, quad: edgeBest.quad } };
+  }
+  return res;
 }
 
 export { dist };
