@@ -29,7 +29,6 @@ import { estimateSkew } from './deskew.js';
 import { trimToContent } from './content.js';
 import {
   normalizeIllumination,
-  stretchContrast,
   toGrayscaleInPlace,
   unsharpMask,
   binarizeSauvola,
@@ -136,13 +135,21 @@ export async function processPage(source, opts = {}, onStage = noop) {
   }
 
   // --- Residual black-border cleanup --------------------------------------
-  if (opts.trimBorder !== false) {
+  const trimBorder = opts.trimBorder !== false;
+  if (trimBorder) {
     const before = raster.width * raster.height;
     raster = trimBlackBorders(raster);
-    const whitened = whitenBorderResidue(raster);
-    meta.trimmed = raster.width * raster.height < before * 0.999 || whitened > 0;
+    meta.trimmed = raster.width * raster.height < before * 0.999;
     await stage('trim');
   }
+  // Dark residue that hugs the page border (desk slivers, shadow wedges) is
+  // painted white after the background has been flattened: on the raw photo a
+  // deep shadow corner looks just like dark residue, on the whitened page the
+  // paper is white and only real residue is still dark.
+  const cleanResidue = () => {
+    if (!trimBorder) return;
+    if (whitenBorderResidue(raster) > 0) meta.trimmed = true;
+  };
 
   const autoDeskew = opts.autoDeskew !== false;
   const finishStraighten = async () => {
@@ -155,31 +162,35 @@ export async function processPage(source, opts = {}, onStage = noop) {
 
   switch (filter) {
     case 'auto': {
+      // Scanner look: white paper, black ink, crisp strokes (colour kept).
       normalizeIllumination(raster, { strength: 1, whiteBalance: true });
-      stretchContrast(raster, 0.008, 0.997);
+      cleanResidue();
       await stage('enhance');
       await finishStraighten();
+      unsharpMask(raster, 0.5, 3);
       break;
     }
     case 'color': {
       normalizeIllumination(raster, { strength: 1, whiteBalance: true, satBoost: 0.3 });
-      stretchContrast(raster, 0.006, 0.996, 0.97);
+      cleanResidue();
       saturate(raster, 1.06);
       await stage('enhance');
       await finishStraighten();
+      unsharpMask(raster, 0.35, 3);
       break;
     }
     case 'gray': {
       normalizeIllumination(raster, { strength: 1, whiteBalance: false });
+      cleanResidue();
       toGrayscaleInPlace(raster);
-      stretchContrast(raster, 0.006, 0.996);
       await stage('enhance');
       await finishStraighten();
-      unsharpMask(raster, 0.45);
+      unsharpMask(raster, 0.5, 3);
       break;
     }
     case 'bw': {
       normalizeIllumination(raster, { strength: 1, whiteBalance: false });
+      cleanResidue();
       toGrayscaleInPlace(raster);
       await stage('enhance');
       await finishStraighten();

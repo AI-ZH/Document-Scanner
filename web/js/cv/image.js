@@ -261,6 +261,26 @@ export function maxFilterGray(gray, w, h, radius) {
   return out;
 }
 
+/** Separable min filter (erosion) on a Float32/Uint8 gray plane. */
+export function minFilterGray(gray, w, h, radius) {
+  const r = Math.max(1, Math.round(radius));
+  const neg = new Float32Array(w * h);
+  for (let i = 0; i < neg.length; i++) neg[i] = 255 - gray[i];
+  const m = maxFilterGray(neg, w, h, r);
+  const out = new Float32Array(w * h);
+  for (let i = 0; i < out.length; i++) out[i] = 255 - m[i];
+  return out;
+}
+
+/**
+ * Morphological closing (dilate then erode) on a gray plane. Used to erase
+ * dark ink strokes, text lines and table rules from a downscaled page so that
+ * only the smooth illumination field ("paper brightness") is left.
+ */
+export function closeGray(gray, w, h, radius) {
+  return minFilterGray(maxFilterGray(gray, w, h, radius), w, h, radius);
+}
+
 /** 3x3 median on a gray plane (Uint8 output). */
 export function median3Gray(gray, w, h) {
   const out = new Uint8Array(w * h);

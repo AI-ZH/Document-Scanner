@@ -348,6 +348,34 @@ test('normalizeIllumination flattens uneven lighting', () => {
   assert.ok(lum(60, 64) < 110, `text should stay dark: ${lum(60, 64)}`);
 });
 
+test('normalizeIllumination whitens shaded paper but keeps a dark desk dark', () => {
+  // An uncropped photo: dark wooden desk on the left, a sheet of paper on the
+  // right whose lower-left corner falls into a deep shadow.
+  const w = 400, h = 300;
+  const r = createRaster(w, h);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const p = (y * w + x) * 4;
+      if (x < 100) { r.data[p] = 42; r.data[p + 1] = 32; r.data[p + 2] = 26; }
+      else {
+        // paper: bright at the top-right, dipping to ~95 in the bottom-left shadow
+        const k = Math.min(1, (Math.hypot((x - 100) / 300, (y - 0) / 300)) / 1.3);
+        const v = 70 + 180 * k;
+        r.data[p] = v; r.data[p + 1] = v * 0.93; r.data[p + 2] = v * 0.86;
+      }
+      r.data[p + 3] = 255;
+    }
+  }
+  normalizeIllumination(r, { strength: 1, whiteBalance: true });
+  const g = toGray(r);
+  let desk = 0, dn = 0;
+  for (let y = 20; y < h - 20; y++) for (let x = 10; x < 80; x++) { desk += g[y * w + x]; dn++; }
+  desk /= dn;
+  assert.ok(desk < 90, `dark desk must stay dark, mean ${desk.toFixed(1)}`);
+  assert.ok(g[10 * w + 250] > 235, `lit paper should be white: ${g[10 * w + 250]}`);
+  assert.ok(g[280 * w + 120] > 215, `shaded paper corner should be lifted: ${g[280 * w + 120]}`);
+});
+
 test('binarizeSauvola + despeckle produce clean bilevel output', () => {
   const w = 240, h = 160;
   const r = createRaster(w, h);
@@ -436,6 +464,26 @@ test('content crop: a blank page and a full-width shadow band are not treated as
   assert.ok(box, 'box still found');
   assert.ok(box.y + box.h < 700, `band ignored (bottom ${box.y + box.h})`);
   assert.ok(box.x >= 180 && box.x + box.w <= 620, 'band does not widen the box');
+});
+
+test('content crop: a dark desk around an uncropped sheet is not content', () => {
+  // Paper on a dark desk: the paper edge is a perfect trap for the content
+  // detector (boundary contrast looks like ink and spans the whole frame).
+  const r = createRaster(800, 1000, 44, 33, 27);
+  fillRect(r, 120, 110, 560, 780, [248, 246, 240]); // sheet with wide margins
+  for (let row = 0; row < 13; row++) {
+    const y = 380 + row * 30;
+    for (let x = 240; x < 560; x += 58) fillRect(r, x, y, 44, 10, [30, 30, 36]);
+  }
+  const box = detectContentBox(r);
+  assert.ok(box, 'content box found');
+  assert.ok(box.x >= 220 && box.x <= 252, `left ${box.x} (paper edge 120 must be ignored)`);
+  assert.ok(box.x + box.w <= 584 && box.x + box.w >= 550, `right ${box.x + box.w} (text ends 574, paper edge 680)`);
+  assert.ok(box.y >= 360 && box.y <= 392, `top ${box.y}`);
+  assert.ok(box.y + box.h <= 762 && box.y + box.h >= 720, `bottom ${box.y + box.h} (ink ends 750, paper edge 890)`);
+  const res = trimToContent(r, { pad: 20 });
+  assert.equal(res.trimmed, true);
+  assert.ok(res.raster.width < 400 && res.raster.height < 420, `${res.raster.width}x${res.raster.height}`);
 });
 
 test('pipeline: textCrop option trims margins around the content', async () => {

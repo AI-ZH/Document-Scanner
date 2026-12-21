@@ -43,6 +43,7 @@ Capture pages with the camera (or import photos), let the app find the paper edg
 - **Auto-straighten (deskew)** — projection-profile deskew with 0.1° refinement; toggle it on/off per page.
 - **Edge / black-border cleanup** — trims residual dark borders after warping and whitens anti-aliased edge fringes; toggle it on/off per page.
 - **Opens instantly (v2.1)** — opening a freshly captured page never blocks behind a full-screen spinner: the page thumbnail is on screen on the first frame, a real 760 px preview (decoded already downscaled, no full-resolution pixel buffer allocated) paints about half a second later, and the full-resolution result replaces it and is saved. The only indicator is a slim progress bar at the top of the preview.
+- **Scanner-grade enhancement (v2.4)** — illumination is flattened with a per-channel morphological background estimate (closing ≈ 1/30 of the long side, bilinear gain up to 6×) so lamp fall-off, warm casts and deep hand shadows vanish while colour is kept; a paper-likeness gate keeps a dark desk dark in uncropped photos. A black/white tone curve then maps the dominant paper level to pure white and ink to black, and an unsharp pass keeps strokes crisp. Measured on a real archive-table photo: paper brightness p25 237 → 253, pixels > 245 from 51 % to 87 %.
 - **5 page filters** — every one of them is a single tap away and renders in place, without a blocking progress overlay:
   | Filter | What it does |
   | --- | --- |

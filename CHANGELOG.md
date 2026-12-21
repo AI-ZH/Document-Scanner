@@ -2,6 +2,55 @@
 
 All notable changes to **Document Scanner** are documented here.
 
+## v2.4.0 — 2026-12-21
+
+"Scanner-grade enhancement" release: pure white paper, black crisp ink, clean B&W.
+
+### Changed — illumination flattening & tone
+- **Per-channel morphological background estimation** in `normalizeIllumination()`:
+  the photo is downscaled to ~480 px, each RGB channel is morphologically
+  closed (dilate → erode, radius ≈ 1/30 of the long side) and lightly blurred
+  to estimate the local paper colour, and every pixel is divided by its
+  bilinearly sampled background gain (capped at 6×). Light fall-off, warm lamp
+  casts and deep hand shadows are flattened in a single pass; colour stays.
+  The old single-channel max-filter background (blocky, systematically too
+  bright) is gone.
+- **Paper-likeness gate**: the gain is blended by a smoothstep of the local
+  background brightness (48–78). Dark furniture in an uncropped photo (desk,
+  floor) stays dark instead of being amplified into noisy colour, while shaded
+  paper (background luminance ≥ 80) still receives full gain.
+- **New `scanTone()` black/white curve**: the dominant paper level (3-bin
+  smoothed mode of the bright histogram) is mapped to pure white
+  (`hi = mode × 0.90`), black point at the 0.4 % darkest percentile clamped
+  below `0.55 × paper`, gamma 1.10. It replaces the global 0.8 % / 99.7 %
+  contrast stretch that left the paper grey. Nearly flat pages fall back
+  untouched.
+- **Sharper strokes**: `unsharpMask` now runs after deskew in Auto (0.5, r3),
+  Color (0.35, r3) and Grayscale (0.5, r3). B&W keeps Sauvola (k = 0.2) plus
+  despeckle on top of the new normalisation.
+
+### Fixed — border residue and text-adaptive crop
+- `whitenBorderResidue()` runs **after** the illumination is flattened (only
+  real dark residue next to the page edge is still dark then), and its strict
+  flood is limited to the border band so a deep shadow no longer whitens a
+  whole corner of the page.
+- Text-adaptive crop switched its ink test to **morphological closing
+  (black-hat)**: the paper edge against a dark desk is no longer mistaken for
+  ink, so the content box still hugs the text block when auto crop is off.
+
+### Measured
+- Real archive-table photo (1440×1920): paper pixel brightness p25 237 → 253,
+  share of pixels > 245: 51 % → 87 %, median saturation 0.024 → 0.008; page
+  opens in 0.42 s and a filter switch takes ~0.28 s.
+- Reconstructed shadowed table photo: paper p25 175 → 247, pure-white share
+  19 % → 76 %.
+- 3000×4000 synthetic phone capture of an A4 page (lamp vignette, deep hand
+  shadow, blur 1.1 px, noise σ3): rectified to 2236×3160 (270 DPI) in ~1.0 s;
+  Auto and B&W both keep every table rule and small glyph; B&W is 93 % pure
+  white.
+- Tests: 49 unit tests (2 new: paper whitened while a dark desk stays dark;
+  dark desk around an uncropped sheet is not content), 63 E2E checks pass.
+
 ## v2.3.0 — 2026-12-21
 
 "True-shape rectification" release: pages keep their real aspect ratio under perspective.

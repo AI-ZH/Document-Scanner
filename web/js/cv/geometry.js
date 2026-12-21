@@ -382,7 +382,7 @@ export function whitenBorderResidue(raster, opts = {}) {
   // Round 1: strict flood from dark border pixels.
   const pushStrict = (x, y) => {
     const i = y * w + x;
-    if (!visited[i] && gray[i] < darkLevel) { visited[i] = 1; strict.push(i); }
+    if (!visited[i] && gray[i] < darkLevel && inBand(x, y)) { visited[i] = 1; strict.push(i); }
   };
   for (let x = 0; x < w; x++) { pushStrict(x, 0); pushStrict(x, h - 1); }
   for (let y = 1; y < h - 1; y++) { pushStrict(0, y); pushStrict(w - 1, y); }

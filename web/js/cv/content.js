@@ -16,7 +16,7 @@
  *  - The trim is conservative: it never removes more than 70% of either
  *    dimension and never cuts into the padding frame around the content.
  */
-import { cropRaster } from './image.js';
+import { cropRaster, closeGray } from './image.js';
 
 function clampInt(v, lo, hi) { return v < lo ? lo : (v > hi ? hi : v); }
 
@@ -63,31 +63,21 @@ export function detectContentBox(raster, opts = {}) {
   const gray = sampleGray(raster, tw, th);
   const n = tw * th;
 
-  // --- local paper level via integral image --------------------------------
-  const integ = new Float64Array((tw + 1) * (th + 1));
-  for (let y = 0; y < th; y++) {
-    let rs = 0;
-    const row = y * tw, dst = (y + 1) * (tw + 1), prev = y * (tw + 1);
-    for (let x = 0; x < tw; x++) {
-      rs += gray[row + x];
-      integ[dst + x + 1] = integ[prev + x + 1] + rs;
-    }
-  }
+  // --- local paper level via morphological closing --------------------------
+  // Closing (dilate → erode) with a radius larger than a stroke fills thin
+  // dark strokes with the surrounding paper colour while leaving large dark
+  // areas (a desk behind an uncropped photo, a heavy shadow) dark. The
+  // black-hat difference therefore isolates ink only: photography borders and
+  // paper edges beside a dark background no longer register as content.
   const rad = Math.max(3, Math.round(Math.min(tw, th) * 0.03));
   const delta = opts.delta ?? 26;
+  const paperLevel = closeGray(gray, tw, th, rad);
 
   // ink mask (Uint8) + row / column statistics
   const ink = new Uint8Array(n);
-  for (let y = 0; y < th; y++) {
-    const ya = Math.max(0, y - rad), yb = Math.min(th, y + rad + 1);
-    const ra = ya * (tw + 1), rb = yb * (tw + 1);
-    for (let x = 0; x < tw; x++) {
-      const xa = Math.max(0, x - rad), xb = Math.min(tw, x + rad + 1);
-      const sum = integ[rb + xb] - integ[ra + xb] - integ[rb + xa] + integ[ra + xa];
-      const localMean = sum / ((xb - xa) * (yb - ya));
-      // ink = noticeably darker than the surrounding paper
-      if (localMean - gray[y * tw + x] > delta) ink[y * tw + x] = 1;
-    }
+  for (let i = 0; i < n; i++) {
+    // ink = noticeably darker than the local paper level
+    if (paperLevel[i] - gray[i] > delta) ink[i] = 1;
   }
 
   // Suppress long straight lines (shadow / scanner edges, table borders that

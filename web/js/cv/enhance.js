@@ -8,7 +8,7 @@ import {
   resizeGray,
   blur3Gray,
   boxBlurGray,
-  maxFilterGray,
+  closeGray,
   median3Gray,
   integralImages,
   resizeRaster,
@@ -61,46 +61,150 @@ export function stretchContrast(raster, loPct = 0.004, hiPct = 0.996, gamma = 1)
 }
 
 /**
+ * Scanner-style tone curve. The paper level is taken as the mode of the bright
+ * half of the luminance histogram; `whiteClip × paper` maps to pure white (so
+ * paper grain, JPEG noise and faint shadow remnants clip cleanly to 255) and
+ * the darkest `blackPct` percentile maps to black. Gamma deepens the
+ * mid-tones a little so ink strokes read as crisp black instead of grey.
+ * Returns { lo, hi, paper } or null when the page has no dominant paper level.
+ */
+export function scanTone(raster, opts = {}) {
+  const blackPct = opts.blackPct ?? 0.004;
+  const whiteClip = opts.whiteClip ?? 0.90;
+  const gamma = opts.gamma ?? 1.10;
+  const hist = new Uint32Array(256);
+  const d = raster.data;
+  let total = 0;
+  for (let p = 0; p < d.length; p += 8) { // every other pixel
+    hist[(d[p] * 77 + d[p + 1] * 150 + d[p + 2] * 29 + 128) >> 8]++;
+    total++;
+  }
+  let mode = -1, best = -1;
+  for (let i = 96; i < 256; i++) {
+    const sm = hist[i] + (i > 0 ? hist[i - 1] : 0) + (i < 255 ? hist[i + 1] : 0);
+    if (sm > best) { best = sm; mode = i; }
+  }
+  if (mode < 0 || best < total * 0.08) return null; // no dominant paper level
+  let acc = 0, lo = 0;
+  for (let i = 0; i < 256; i++) { acc += hist[i]; if (acc >= total * blackPct) { lo = i; break; } }
+  if (lo > mode * 0.55) lo = Math.round(mode * 0.55); // keep light pages from crushing
+  const hi = Math.min(255, mode) * whiteClip;
+  if (hi - lo < 24) return null; // nearly flat page: leave it alone
+  const lut = new Uint8Array(256);
+  const range = hi - lo;
+  for (let i = 0; i < 256; i++) {
+    let t = (i - lo) / range;
+    if (t < 0) t = 0; else if (t > 1) t = 1;
+    lut[i] = Math.round(255 * (gamma === 1 ? t : Math.pow(t, gamma)));
+  }
+  applyToneLut(raster, lut);
+  return { lo, hi, paper: mode };
+}
+
+/** Area-average RGBA raster down to dsW×dsH, one Float32 plane per channel. */
+function downscaleChannels(data, w, h, dsW, dsH) {
+  const out = [new Float32Array(dsW * dsH), new Float32Array(dsW * dsH), new Float32Array(dsW * dsH)];
+  const sx = w / dsW, sy = h / dsH;
+  for (let y = 0; y < dsH; y++) {
+    const y0 = Math.floor(y * sy), y1 = Math.max(y0 + 1, Math.min(h, Math.ceil((y + 1) * sy)));
+    for (let x = 0; x < dsW; x++) {
+      const x0 = Math.floor(x * sx), x1 = Math.max(x0 + 1, Math.min(w, Math.ceil((x + 1) * sx)));
+      let sr = 0, sg = 0, sb = 0, cnt = 0;
+      for (let yy = y0; yy < y1; yy++) {
+        let p = (yy * w + x0) * 4;
+        for (let xx = x0; xx < x1; xx++, p += 4) { sr += data[p]; sg += data[p + 1]; sb += data[p + 2]; cnt++; }
+      }
+      const o = y * dsW + x;
+      out[0][o] = sr / cnt; out[1][o] = sg / cnt; out[2][o] = sb / cnt;
+    }
+  }
+  return out;
+}
+
+/**
  * Illumination normalization / "magic color" background whitening:
- *  1. estimate the paper background with a large max-filter + blur on a
- *     downscaled luminance plane (ink strokes vanish, shadows remain),
- *  2. divide every channel by that background → uneven light and shadows
- *     disappear while text and colours are preserved,
- *  3. neutralize the paper colour cast (grey-world on bright pixels),
- *  4. gentle tone stretch.
+ *  1. downscale the page and estimate the paper brightness of every channel
+ *     with a morphological closing (max-filter then min-filter): ink strokes,
+ *     table rules and text lines are erased while lighting, shadows and
+ *     colour casts stay,
+ *  2. divide every channel by its own smoothed background → uneven light,
+ *     gradients, hand/phone shadows and colour casts disappear while text and
+ *     printed colours are preserved,
+ *  3. scanner tone curve (scanTone): paper → pure white, ink → black,
+ *  4. neutralise any remaining colour cast with a grey-world balance on bright
+ *     pixels, then optionally boost saturation.
  */
 export function normalizeIllumination(raster, opts = {}) {
   const strength = opts.strength ?? 1;
   const whiteBalance = opts.whiteBalance ?? true;
   const satBoost = opts.satBoost ?? 0;
+  const maxGain = opts.maxGain ?? 6;
   const { width: w, height: h, data } = raster;
-  const n = w * h;
 
-  const L = toGrayFloat(raster);
-  const dsW = Math.max(32, Math.round(w * Math.min(1, 480 / Math.max(w, h))));
-  const dsH = Math.max(32, Math.round(h * Math.min(1, 480 / Math.max(w, h))));
-  const Lds = resizeGray(L, w, h, dsW, dsH);
-  const r = Math.max(3, Math.round(Math.max(dsW, dsH) / 34));
-  const bgDs = boxBlurGray(maxFilterGray(Lds, dsW, dsH, r), dsW, dsH, Math.max(2, Math.round(r * 0.5)));
-  const bg = resizeGray(bgDs, dsW, dsH, w, h);
+  const sc = Math.min(1, (opts.maxSide ?? 480) / Math.max(w, h));
+  const dsW = Math.max(32, Math.round(w * sc));
+  const dsH = Math.max(32, Math.round(h * sc));
+  const planes = downscaleChannels(data, w, h, dsW, dsH);
+  // Closing radius ≈ 1/30 of the long side: wide enough to swallow text lines
+  // and table rules at preview scale, small enough to follow real shadow edges.
+  const rad = Math.max(3, Math.round(Math.max(dsW, dsH) / 30));
+  const bg = planes.map((pl) => {
+    const closed = closeGray(pl, dsW, dsH, rad);
+    return boxBlurGray(closed, dsW, dsH, Math.max(1, Math.round(rad * 0.35)));
+  });
 
-  for (let i = 0, p = 0; i < n; i++, p += 4) {
-    const b = bg[i] < 40 ? 40 : bg[i];
-    const gain = 255 / b;
-    const g = 1 + (gain - 1) * strength;
-    data[p] = clamp255(data[p] * g);
-    data[p + 1] = clamp255(data[p + 1] * g);
-    data[p + 2] = clamp255(data[p + 2] * g);
+  // Bilinear lookup tables into the small background planes.
+  const kx = dsW / w, ky = dsH / h;
+  const x0 = new Int32Array(w), x1 = new Int32Array(w), wx = new Float32Array(w);
+  for (let x = 0; x < w; x++) {
+    const fx = (x + 0.5) * kx - 0.5;
+    let a = Math.floor(fx);
+    let t = fx - a;
+    if (a < 0) { a = 0; t = 0; } else if (a > dsW - 1) { a = dsW - 1; t = 0; }
+    x0[x] = a; x1[x] = a + 1 < dsW ? a + 1 : a; wx[x] = t;
+  }
+  const bgR = bg[0], bgG = bg[1], bgB = bg[2];
+  for (let y = 0; y < h; y++) {
+    const fy = (y + 0.5) * ky - 0.5;
+    let ya = Math.floor(fy);
+    let ty = fy - ya;
+    if (ya < 0) { ya = 0; ty = 0; } else if (ya > dsH - 1) { ya = dsH - 1; ty = 0; }
+    const yb = ya + 1 < dsH ? ya + 1 : ya;
+    const r0 = ya * dsW, r1 = yb * dsW;
+    const ty0 = 1 - ty;
+    let p = y * w * 4;
+    for (let x = 0; x < w; x++, p += 4) {
+      const a = x0[x], b = x1[x], t = wx[x];
+      const w00 = (1 - t) * ty0, w10 = t * ty0, w01 = (1 - t) * ty, w11 = t * ty;
+      let bR = bgR[r0 + a] * w00 + bgR[r0 + b] * w10 + bgR[r1 + a] * w01 + bgR[r1 + b] * w11;
+      let bG = bgG[r0 + a] * w00 + bgG[r0 + b] * w10 + bgG[r1 + a] * w01 + bgG[r1 + b] * w11;
+      let bB = bgB[r0 + a] * w00 + bgB[r0 + b] * w10 + bgB[r1 + a] * w01 + bgB[r1 + b] * w11;
+      // Only whiten where the local background looks like paper (bright
+      // enough). Dark furniture behind an uncropped photo (desk, floor) stays
+      // as it is instead of being amplified into noisy colour.
+      const bl = 0.299 * bR + 0.587 * bG + 0.114 * bB;
+      let pk = (bl - 48) / 30;
+      if (pk <= 0) continue;
+      if (pk > 1) pk = 1; else pk = pk * pk * (3 - 2 * pk);
+      if (bR < 24) bR = 24; if (bG < 24) bG = 24; if (bB < 24) bB = 24;
+      let gR = 255 / bR, gG = 255 / bG, gB = 255 / bB;
+      if (gR > maxGain) gR = maxGain; if (gG > maxGain) gG = maxGain; if (gB > maxGain) gB = maxGain;
+      const k = strength * pk;
+      gR = 1 + (gR - 1) * k; gG = 1 + (gG - 1) * k; gB = 1 + (gB - 1) * k;
+      data[p] = clamp255(data[p] * gR);
+      data[p + 1] = clamp255(data[p + 1] * gG);
+      data[p + 2] = clamp255(data[p + 2] * gB);
+    }
   }
 
-  // Tone stretch (after flattening, the paper sits at ~255 already).
-  const lut = buildToneLut(raster, opts.loPct ?? 0.006, opts.hiPct ?? 0.995, 1);
-  applyToneLut(raster, lut);
+  // Scanner tone curve: paper → pure white, ink → black.
+  if (opts.tone !== false) scanTone(raster, opts.toneOpts || {});
 
   // Paper white balance: neutralise the colour cast of bright pixels.
   if (whiteBalance) {
     const sum = [0, 0, 0];
     let cnt = 0;
+    const n = w * h;
     const step = Math.max(1, Math.floor(n / 60000));
     for (let i = 0; i < n; i += step) {
       const p = i * 4;
