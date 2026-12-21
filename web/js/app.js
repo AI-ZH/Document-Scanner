@@ -24,7 +24,7 @@ import { exportPdf, exportImages } from './export/exporter.js';
 
 /* ------------------------------------------------------------------ state */
 
-const APP_VERSION = '2.5.0';
+const APP_VERSION = '2.6.0';
 const LS_SETTINGS = 'ds.settings';
 const STAGE_TEXT = {
   warp: 'stageWarp', trim: 'stageTrim', enhance: 'stageEnhance',
@@ -327,7 +327,10 @@ function homeHtml(docs) {
           </div>
         </div>
         <div class="home-top-actions">
-          <button class="icon-btn" data-act="home-lang" aria-label="${escapeHtml(t('language'))}" title="${escapeHtml(t('language'))}">${icon('globe', 22)}</button>
+          <button class="lang-switch" data-act="home-lang" role="switch" aria-checked="${lang === 'en'}" aria-label="${escapeHtml(t('langSwitchTip'))}" title="${escapeHtml(t('langSwitchTip'))}">
+            <span class="lang-opt ${lang === 'zh' ? 'on' : ''}" lang="zh-CN">中</span>
+            <span class="lang-opt ${lang === 'en' ? 'on' : ''}" lang="en">EN</span>
+          </button>
           <button class="icon-btn" data-act="home-settings" aria-label="${escapeHtml(t('settings'))}" title="${escapeHtml(t('settings'))}">${icon('settings', 22)}</button>
         </div>
       </header>
@@ -605,7 +608,25 @@ function refreshEditor() {
   if (!doc || !doc.pages.length) return;
   state.pageIndex = Math.max(0, Math.min(doc.pages.length - 1, state.pageIndex));
   appRoot().innerHTML = editorHtml(doc, state.pageIndex);
+  wireEdgeFades(appRoot());
   setPreview(doc, doc.pages[state.pageIndex]);
+}
+
+/* Horizontally scrolling strips (filters, page actions, filmstrip) fade their
+   outer edge while there is more content off-screen, so a chip cut off by the
+   viewport reads as "scroll for more" instead of "broken layout". */
+function wireEdgeFades(root) {
+  root.querySelectorAll('.filter-strip, .action-row, .thumbs-scroll').forEach((el) => {
+    if (el._updFade) { el._updFade(); return; }
+    const upd = () => {
+      const max = el.scrollWidth - el.clientWidth;
+      el.classList.toggle('fade-l', max > 2 && el.scrollLeft > 2);
+      el.classList.toggle('fade-r', max > 2 && max - el.scrollLeft > 2);
+    };
+    el.addEventListener('scroll', upd, { passive: true });
+    el._updFade = upd;
+    upd();
+  });
 }
 
 /**
@@ -660,6 +681,9 @@ function syncEditorControls(page) {
     meta.textContent = page.outW ? metaLine(page) : '';
     meta.hidden = !page.outW;
   }
+
+  // Chip labels / locked states change widths: refresh the scroll-edge fades.
+  root.querySelectorAll('.filter-strip, .action-row, .thumbs-scroll').forEach((el) => { if (el._updFade) el._updFade(); });
 
   const needsReview = page.autoCrop !== false && !!page.cropSuspect;
   const cropChip = root.querySelector('.act-chip[data-act="editor-crop"]');

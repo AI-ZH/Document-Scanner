@@ -2,6 +2,39 @@
 
 All notable changes to **Document Scanner** are documented here.
 
+## v2.6.0 — 2026-12-21
+
+"Clearer controls" release: an unmistakable language switch, a header that no longer clips, and scroll cues on the editor rails.
+
+### Changed — language switch (home header)
+- The lone globe icon-button is replaced by a **中 | EN pill**: both languages are always
+  visible and the active one is filled in brand blue (`role="switch"`,
+  `aria-checked`, `aria-label="Switch interface language (中文 / English)"`). The whole
+  78×40 pill is one tap target; tapping flips the language and `<html lang>` follows
+  (zh-CN / en). Previously only a bare outline globe hinted at "language" — and it did
+  not even look like a button.
+- **Header fits again.** Brand logo 44 → 42 px, tighter paddings, title uses
+  `clamp(17px, 5vw, 19px)` with ellipsis, and the taglines were shortened
+  (zh 「本地处理 · 离线 · 双层 PDF」, en "On-device · searchable PDF"). At 390 px and
+  360 px wide both the title and the subtitle now render in full; before, the subtitle
+  was cut mid-phrase next to the buttons.
+
+### Added — scroll cues on the editor's horizontal rails
+- The filter strip, the page-action chips (Auto crop / Paper / Text crop / Rotate / …)
+  and the page filmstrip **fade their outer edge** (26 px mask gradient) while more
+  content is off-screen, and fade on the left once scrolled past the start. Before, the
+  chips that did not fit (e.g. "Rotate") were simply sliced off at the viewport edge
+  with no hint the row scrolls.
+- Edge state refreshes on scroll, after every editor re-render and whenever chip
+  labels or locked states change width.
+
+### Testing
+- New E2E checks: the switch shows 中 and EN, the active half is the current language,
+  `role`/`aria-label` are set, the tap target is ≥ 70×40, the subtitle is not clipped;
+  after a tap 中 is highlighted and `<html lang>` = zh-CN; the action rail gets `fade-r`
+  when chips are off-screen, flips to `fade-l` at the end and back.
+- 55 unit tests, 84 E2E checks pass.
+
 ## v2.5.0 — 2026-12-21
 
 "Paper-aware scans + copyable OCR" release: an A4 sheet comes out as an A4 sheet, and

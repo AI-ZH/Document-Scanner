@@ -5,7 +5,8 @@
 const STRINGS = {
   // App / general
   appName: ['Document Scanner', 'Document Scanner'],
-  tagline: ['手机端文档扫描 · 本地处理 · 双层 PDF', 'Mobile document scanning · on-device · double-layer PDF'],
+  tagline: ['本地处理 · 离线 · 双层 PDF', 'On-device · searchable PDF'],
+  langSwitchTip: ['切换界面语言（中文 / English）', 'Switch interface language (中文 / English)'],
   ok: ['确定', 'OK'],
   cancel: ['取消', 'Cancel'],
   close: ['关闭', 'Close'],

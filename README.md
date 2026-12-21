@@ -64,7 +64,8 @@ Capture pages with the camera (or import photos), let the app find the paper edg
 - **Save / Share** — in the browser the file downloads (or uses the Web Share API); in the Android app it is written to **Downloads** via MediaStore or opened in the system share sheet.
 
 ### 🎨 Experience
-- Mobile-first UI with large touch targets, safe-area insets, bottom sheets, light **and** dark theme, and full **English / 简体中文** localisation.
+- Mobile-first UI with large touch targets, safe-area insets, bottom sheets, light **and** dark theme, and full **English / 简体中文** localisation — the home header carries a **中 | EN** pill switch (v2.6) that always shows both languages with the active one filled; the header title and subtitle fit without clipping from 360 px wide.
+- **Scroll cues on the editor rails (v2.6)** — the filter strip, the page-action chips and the filmstrip fade their outer edge while more chips are off-screen, so a chip cut by the viewport reads as "scroll for more".
 - **PWA**: installable to the home screen on Android/iOS/desktop, works completely offline via a content-hashed service-worker precache. **Auto-updates**: the app checks for a new service worker on load, on returning to the foreground and when the network comes back; a new version either reloads silently on the home screen or shows a one-tap *"New version ready — tap to refresh"* banner.
 - **Android app**: the same web app bundled in a tiny WebView shell — **no INTERNET permission is requested**, so the "nothing leaves your phone" promise is enforced by the OS.
 - Documents, page originals, processed pages and OCR caches are stored in **IndexedDB** on-device; nothing is synced anywhere.

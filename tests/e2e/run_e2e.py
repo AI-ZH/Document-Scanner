@@ -159,8 +159,18 @@ def main():
         page.goto(base, wait_until="load")
         page.wait_for_selector(".view-home h1", timeout=15000)
         check(page.inner_text("h1").strip() == "Document Scanner", "home renders in English")
-        check(page.evaluate("() => window.__ds.version") == "2.5.0", "app version is 2.5.0")
+        check(page.evaluate("() => window.__ds.version") == "2.6.0", "app version is 2.6.0")
         page.wait_for_timeout(500)
+        ls = page.evaluate("""() => { const b = document.querySelector('.lang-switch'); if (!b) return null;
+            const r = b.getBoundingClientRect(); const sub = document.querySelector('.brand-text p');
+            return {w: Math.round(r.width), h: Math.round(r.height), opts: [...b.querySelectorAll('.lang-opt')].map(e => e.textContent),
+                    on: [...b.querySelectorAll('.lang-opt.on')].map(e => e.textContent), aria: b.getAttribute('aria-label'),
+                    role: b.getAttribute('role'), subClip: sub.scrollWidth - sub.clientWidth}; }""")
+        print("  lang switch:", ls)
+        check(ls is not None and ls["opts"] == ["中", "EN"], "language switch shows both 中 and EN")
+        check(ls["on"] == ["EN"] and ls["role"] == "switch" and "language" in ls["aria"].lower(), "active half is EN and the control is labelled as a language switch")
+        check(ls["h"] >= 40 and ls["w"] >= 70, f"language switch is a comfortable tap target ({ls['w']}x{ls['h']})")
+        check(ls["subClip"] <= 0, "header subtitle is not clipped next to the language switch")
 
         print("2. Import two photos → editor")
         page.click('[data-act="home-import"]')
@@ -183,6 +193,16 @@ def main():
         check(info[1]["pagePortrait"] is True, "page 2 is a portrait page in the photo (edges mapped upright)")
         page.wait_for_timeout(300)
         shot(page, "editor.png")
+        fade = page.evaluate("""() => { const el = document.querySelector('.action-row'); if (!el) return null;
+            return {fadeR: el.classList.contains('fade-r'), fadeL: el.classList.contains('fade-l'), more: el.scrollWidth - el.clientWidth}; }""")
+        print("  action rail fades:", fade)
+        check(fade is not None and fade["more"] > 0 and fade["fadeR"] is True and fade["fadeL"] is False, "action rail with off-screen chips fades its right edge")
+        page.evaluate("() => { const el = document.querySelector('.action-row'); el.scrollLeft = el.scrollWidth; el.dispatchEvent(new Event('scroll')); }")
+        page.wait_for_timeout(120)
+        fade2 = page.evaluate("() => { const el = document.querySelector('.action-row'); return {fadeR: el.classList.contains('fade-r'), fadeL: el.classList.contains('fade-l')}; }")
+        check(fade2["fadeR"] is False and fade2["fadeL"] is True, "at the end of the rail the fade flips to the left edge")
+        page.evaluate("() => { const el = document.querySelector('.action-row'); el.scrollLeft = 0; el.dispatchEvent(new Event('scroll')); }")
+        page.wait_for_timeout(120)
 
         print("2b. Editor toggles: text crop & auto crop on/off")
         wid0 = info[0]["w"]
@@ -385,6 +405,8 @@ def main():
         page.click('[data-act="home-lang"]')
         page.wait_for_timeout(500)
         check("扫描文档" in page.inner_text(".hero-card h2"), "home switches to Chinese")
+        zh_on = page.evaluate("() => [...document.querySelectorAll('.lang-switch .lang-opt.on')].map(e => e.textContent)")
+        check(zh_on == ["中"] and page.evaluate("() => document.documentElement.lang") == "zh-CN", "language switch now highlights 中 and <html lang> follows")
         shot(page, "home-zh.png")
         page.click(".doc-open")
         wait_editor_ready()
