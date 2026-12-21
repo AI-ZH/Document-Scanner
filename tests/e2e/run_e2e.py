@@ -159,7 +159,7 @@ def main():
         page.goto(base, wait_until="load")
         page.wait_for_selector(".view-home h1", timeout=15000)
         check(page.inner_text("h1").strip() == "Document Scanner", "home renders in English")
-        check(page.evaluate("() => window.__ds.version") == "2.2.0", "app version is 2.2.0")
+        check(page.evaluate("() => window.__ds.version") == "2.3.0", "app version is 2.3.0")
         page.wait_for_timeout(500)
 
         print("2. Import two photos → editor")

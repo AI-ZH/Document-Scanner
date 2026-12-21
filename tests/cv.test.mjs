@@ -7,6 +7,7 @@ import { createRaster, toGray, resizeRaster } from '../web/js/cv/image.js';
 import {
   orderCorners, warpPerspective, quadOutputSize, rotate90, rotateArbitrary,
   trimUniformBorders, trimBlackBorders, whitenBorderResidue, quadArea, insetQuad,
+  quadAspect, ASSUMED_FOCAL,
 } from '../web/js/cv/geometry.js';
 import { detectQuad } from '../web/js/cv/detect.js';
 import { estimateSkew } from '../web/js/cv/deskew.js';
@@ -455,4 +456,69 @@ test('pipeline: textCrop option trims margins around the content', async () => {
   assert.ok(stages.includes('content'));
   assert.ok(on.raster.width < off.raster.width * 0.72, `${on.raster.width} vs ${off.raster.width}`);
   assert.ok(on.raster.height < off.raster.height * 0.55, `${on.raster.height} vs ${off.raster.height}`);
+});
+
+/* ------------------------------------------------- aspect under perspective */
+
+// Project a flat W×H rectangle (centred on the optical axis, tilted about the
+// horizontal axis by `tilt`°, rolled about the optical axis by `roll`°) through
+// a pinhole camera at distance D with focal length f.
+function projectPage(W, H, { tilt, roll = 0, D, f }) {
+  const t = (tilt * Math.PI) / 180, r = (roll * Math.PI) / 180;
+  const pts = [[-W / 2, -H / 2], [W / 2, -H / 2], [W / 2, H / 2], [-W / 2, H / 2]];
+  const out = pts.map(([x, y]) => {
+    // tilt about x (paper leans away), then roll about the camera axis (z)
+    const y1 = y * Math.cos(t), z1 = y * Math.sin(t);
+    const x2 = x * Math.cos(r) - y1 * Math.sin(r);
+    const y2 = x * Math.sin(r) + y1 * Math.cos(r);
+    const z = D + z1;
+    return { x: f * x2 / z, y: f * y2 / z };
+  });
+  return out;
+}
+
+test('quadAspect recovers the true page aspect under keystone foreshortening', () => {
+  const W = 3000, H = 4000, f = ASSUMED_FOCAL * H;
+  let worst = 0;
+  for (const [pw, ph] of [[210, 297], [297, 210]]) {
+    const truth = pw / ph;
+    for (const tilt of [20, 35, 50]) {
+      for (const roll of [0, 12, -25]) {
+        const q = projectPage(pw, ph, { tilt, roll, D: 600, f });
+        // order to TL,TR,BR,BL in image space (y grows downward)
+        const ordered = orderCorners(q.map((p) => ({ x: p.x + W / 2, y: p.y + H / 2 })));
+        const got = quadAspect(ordered, W, H);
+        const err = Math.abs(got - truth) / truth;
+        worst = Math.max(worst, err);
+        assert.ok(err < 0.08, `tilt ${tilt} roll ${roll} ${pw}x${ph}: got ${got.toFixed(3)} vs ${truth.toFixed(3)}`);
+      }
+    }
+  }
+  assert.ok(worst < 0.08, `worst error ${(worst * 100).toFixed(1)}%`);
+});
+
+test('quadOutputSize uses the rectified aspect (real keystoned photo case)', () => {
+  // A4 sheet seen from above at an angle: near edge is much wider than the
+  // far edge. The old max-of-opposite-edges rule returned 853×943 (0.904);
+  // the page is 0.707, so the rectified text came out ~22% too narrow.
+  const quad = [{ x: 290, y: 358 }, { x: 905, y: 471 }, { x: 1009, y: 1373 }, { x: 160, y: 1292 }];
+  const size = quadOutputSize(quad, 4200, 1338, 1584);
+  const ratio = size.width / size.height;
+  assert.ok(Math.abs(ratio - 0.707) < 0.05, `aspect ${ratio.toFixed(3)} (${size.width}x${size.height})`);
+  assert.ok(Math.max(size.width, size.height) === 943, 'long side keeps the measured resolution');
+});
+
+test('quadOutputSize: full-frame quad matches the photo aspect; legacy call unchanged', () => {
+  const full = [{ x: 0, y: 0 }, { x: 3000, y: 0 }, { x: 3000, y: 4000 }, { x: 0, y: 4000 }];
+  const s = quadOutputSize(full, 4200, 3000, 4000);
+  assert.deepEqual(s, { width: 3000, height: 4000 });
+  // Without photo dimensions the previous heuristic still applies.
+  assert.deepEqual(quadOutputSize(full, 4200), { width: 3000, height: 4000 });
+  // maxSide still caps the long side.
+  const capped = quadOutputSize(full, 1000, 3000, 4000);
+  assert.deepEqual(capped, { width: 750, height: 1000 });
+  // Degenerate quad (zero area) must not throw or produce NaN.
+  const deg = [{ x: 5, y: 5 }, { x: 5, y: 5 }, { x: 5, y: 5 }, { x: 5, y: 5 }];
+  const d = quadOutputSize(deg, 4200, 1000, 1000);
+  assert.ok(d.width >= 2 && d.height >= 2 && Number.isFinite(d.width) && Number.isFinite(d.height));
 });

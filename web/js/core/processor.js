@@ -96,7 +96,7 @@ function warpAndRotate(src, page, quad, maxSide) {
   const q = quad && quad.length === 4
     ? clampQuad(orderCorners(quad), src.width, src.height)
     : fullQuad(src.width, src.height);
-  const size = quadOutputSize(q, maxSide);
+  const size = quadOutputSize(q, maxSide, src.width, src.height);
   let raster = warpPerspective(src, q, size.width, size.height);
   const rot = (((page.rotation || 0) % 4) + 4) % 4;
   if (rot) raster = rotate90(raster, rot);
@@ -108,7 +108,7 @@ function rectifiedRaster(doc, page, src, quad, maxSide) {
   const q = quad && quad.length === 4
     ? clampQuad(orderCorners(quad), page.srcW, page.srcH)
     : fullQuad(page.srcW, page.srcH);
-  const size = quadOutputSize(q, maxSide);
+  const size = quadOutputSize(q, maxSide, page.srcW, page.srcH);
   const sig = [
     page.srcW, page.srcH, size.width, size.height,
     page.rotation || 0,

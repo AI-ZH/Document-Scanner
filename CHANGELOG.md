@@ -2,6 +2,42 @@
 
 All notable changes to **Document Scanner** are documented here.
 
+## v2.3.0 — 2026-12-21
+
+"True-shape rectification" release: pages keep their real aspect ratio under perspective.
+
+### Fixed — rectified text is no longer squashed horizontally
+- **`quadOutputSize()` mis-measured the page under an oblique view.** It took
+  the largest of each pair of opposite edges (`max(top, bottom) × max(left, right)`).
+  In a handheld, keystoned photo the near edge is enlarged and the far edge is
+  shrunk, so mixing them over-estimated the width/height ratio — a keystoned A4
+  capture came out at 0.90 (851×943) instead of 0.707, leaving every glyph
+  ~20 % narrower once the page was turned to read (the "字被压瘦" report).
+- **New `quadAspect(quad, imgW, imgH, focal = 0.9)`** (`web/js/cv/geometry.js`)
+  recovers the rectangle's true aspect from the unit-square → quad homography
+  `H = [m1 m2 m3]` (Zhang & He, "Whiteboard scanning and image enhancement"):
+  shift `H` to the principal point at the image centre, then the page's two
+  orthogonal edge directions have 3D lengths `|M|² = |m'|² / f² + mz²` and the
+  aspect is `|M1| / |M2|`. The focal length is assumed to be `0.9 × long side`
+  (≈ 26 mm-equivalent phone main camera); corner noise of ±4.5 px moves the
+  estimate by only ~1.2 %.
+- **`quadOutputSize(quad, maxSide, imgW, imgH)`** now keeps the larger measured
+  edge only as the resolution anchor and derives the other side from the
+  rectified aspect. Quads without a known frame size (legacy calls, `tiny.jpg`)
+  and degenerate quads fall back to the previous rule; a full-frame quad returns
+  the photo's own dimensions.
+- **Every warp path passes the photo size**: `warpAndRotate()`,
+  `rectifiedRaster()` (editor + cached quick pass + thumbnails) and
+  `processPage()`.
+- **Measured**: the keystoned A4 capture that rectified to 851×943 (0.902) now
+  comes out 679×943 (0.720 vs the true 0.707); a real desk-table photo
+  (fronto-parallel) is unchanged (1191×734 vs 1190×731). Pinhole simulation
+  (tilt 10–58°, roll ±30°, 1960 in-frame views): mean aspect error 36.1 %
+  (p90 79 %) before → 2.4 % (p90 5.9 %, max 12 %) after.
+- **Tests**: 3 new cases in `tests/cv.test.mjs` — projected paper recovered
+  across tilt/roll for portrait and landscape sheets, the real keystoned quad,
+  and full-frame / `maxSide` cap / legacy / degenerate fallbacks (47 total).
+
 ## v2.2.0 — 2026-12-21
 
 "Smooth like a native document camera" release: live overlay tracking, capture latency.

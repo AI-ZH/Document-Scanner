@@ -104,7 +104,7 @@ export async function processPage(source, opts = {}, onStage = noop) {
     quad = fullQuad(raster.width, raster.height);
   } else {
     const maxSide = preview ? 420 : (opts.maxSide ?? MAX_SIDE);
-    const size = quadOutputSize(quad, maxSide);
+    const size = quadOutputSize(quad, maxSide, source.width, source.height);
     await stage('warp');
     raster = warpPerspective(source, quad, size.width, size.height);
     if (rotation) raster = rotate90(raster, rotation);

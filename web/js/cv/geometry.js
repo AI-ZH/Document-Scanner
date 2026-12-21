@@ -93,11 +93,56 @@ export function unitSquareToQuad(quad) {
   ];
 }
 
+/**
+ * Focal length assumed for a phone main camera when the real intrinsics are
+ * unknown, as a multiple of the image's long side (~26 mm equivalent). Only
+ * used to recover a page's true aspect ratio under perspective.
+ */
+export const ASSUMED_FOCAL = 0.9;
+
+/**
+ * True width / height ratio of the flat rectangle that projects to `quad`
+ * inside an `imgW × imgH` photo, assuming the principal point is the image
+ * centre and the focal length is `focal × max(imgW, imgH)`.
+ *
+ * Zhang & He ("Whiteboard scanning and image enhancement"): the homography
+ * H = [m1 m2 m3] mapping the unit square to the quad sends the rectangle's two
+ * orthogonal edge directions to m1 and m2. After shifting H so the origin is
+ * the principal point, their 3D lengths are
+ *   |M|² = |m'|² / f² + mz²
+ * and the aspect ratio is |M1| / |M2|. This undoes the keystone foreshortening
+ * that makes near edges wider than far ones. Returns NaN for a degenerate quad.
+ */
+export function quadAspect(quad, imgW, imgH, focal = ASSUMED_FOCAL) {
+  if (!(imgW > 0) || !(imgH > 0)) return NaN;
+  const [a, b, c, d, e, f, g, h] = unitSquareToQuad(quad);
+  const cx = imgW / 2, cy = imgH / 2;
+  const F = focal * Math.max(imgW, imgH);
+  const inv = 1 / (F * F);
+  const x1 = a - cx * g, y1 = d - cy * g;
+  const x2 = b - cx * h, y2 = e - cy * h;
+  const m1 = (x1 * x1 + y1 * y1) * inv + g * g;
+  const m2 = (x2 * x2 + y2 * y2) * inv + h * h;
+  if (!(m1 > 0) || !(m2 > 0)) return NaN;
+  return Math.sqrt(m1 / m2);
+}
+
 /** Output size (pixels) that preserves source resolution for the given quad. */
-export function quadOutputSize(quad, maxSide = 4200) {
+export function quadOutputSize(quad, maxSide = 4200, imgW = 0, imgH = 0) {
   const [tl, tr, br, bl] = quad;
   let w = Math.max(dist(tl, tr), dist(bl, br));
   let h = Math.max(dist(tl, bl), dist(tr, br));
+  // Taking the largest of each pair of opposite edges over-estimates the page
+  // aspect under an oblique camera (it mixes a near, enlarged edge with a far,
+  // shrunken one), which squashed the rectified text horizontally. When the
+  // photo size is known, recover the true aspect from the homography instead
+  // and keep the larger measured edge only as the resolution anchor.
+  const aspect = quadAspect(quad, imgW, imgH);
+  if (Number.isFinite(aspect) && aspect > 0.12 && aspect < 8) {
+    const longPx = Math.max(w, h);
+    if (aspect >= 1) { w = longPx; h = longPx / aspect; }
+    else { h = longPx; w = longPx * aspect; }
+  }
   w = Math.max(2, Math.round(w));
   h = Math.max(2, Math.round(h));
   const longSide = Math.max(w, h);
