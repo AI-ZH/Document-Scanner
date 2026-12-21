@@ -7,7 +7,8 @@ import { createRaster, toGray, resizeRaster } from '../web/js/cv/image.js';
 import {
   orderCorners, warpPerspective, quadOutputSize, rotate90, rotateArbitrary,
   trimUniformBorders, trimBlackBorders, whitenBorderResidue, quadArea, insetQuad,
-  quadAspect, ASSUMED_FOCAL,
+  quadAspect, ASSUMED_FOCAL, PAPER_SIZES, paperSize, matchPaper, paperOutputSize,
+  fitToSize, rotateInPlace,
 } from '../web/js/cv/geometry.js';
 import { detectQuad } from '../web/js/cv/detect.js';
 import { estimateSkew } from '../web/js/cv/deskew.js';
@@ -569,4 +570,101 @@ test('quadOutputSize: full-frame quad matches the photo aspect; legacy call unch
   const deg = [{ x: 5, y: 5 }, { x: 5, y: 5 }, { x: 5, y: 5 }, { x: 5, y: 5 }];
   const d = quadOutputSize(deg, 4200, 1000, 1000);
   assert.ok(d.width >= 2 && d.height >= 2 && Number.isFinite(d.width) && Number.isFinite(d.height));
+});
+
+
+/* ------------------------------------------------------- paper size (v2.5) */
+
+test('matchPaper: A4/A3/A5 share the A-series ratio, Letter/Legal recognised, others rejected', () => {
+  assert.equal(matchPaper(210 / 297), 'a4');
+  assert.equal(matchPaper(297 / 210), 'a4');            // landscape input
+  assert.equal(matchPaper(297 / 420), 'a4');            // A3 → A4 cluster
+  assert.equal(matchPaper(148 / 210), 'a4');            // A5 → A4 cluster
+  assert.equal(matchPaper(215.9 / 279.4), 'letter');
+  assert.equal(matchPaper(215.9 / 355.6), 'legal');
+  // Camera-native ratios must NOT be snapped by accident.
+  assert.equal(matchPaper(0.75), null);                 // 3:4 photo
+  assert.equal(matchPaper(0.8), null);                  // 4:5 photo
+  assert.equal(matchPaper(0.96), null);                 // photo of a form, keystone-ish
+  assert.equal(matchPaper(0.647), null);
+  assert.equal(matchPaper(NaN), null);
+  assert.equal(matchPaper(0), null);
+  assert.equal(matchPaper(-1), null);
+  assert.equal(paperSize('a4').long, 297);
+  assert.equal(paperSize('auto'), null);
+  assert.equal(paperSize('nope'), null);
+});
+
+test('paperOutputSize / quadOutputSize: exact standard pixel sizes and round DPI', () => {
+  // A4 at 300 DPI and 200 DPI are the canonical numbers.
+  assert.deepEqual(paperOutputSize('a4', 3508), { width: 2480, height: 3508, dpi: 300 });
+  assert.deepEqual(paperOutputSize('a4', 2341), { width: 1654, height: 2339, dpi: 200 });
+  assert.deepEqual(paperOutputSize('a4', 2480, true), { width: 2479, height: 1753, dpi: 212 });
+  assert.equal(paperOutputSize('auto', 2000), null);
+  // Free-aspect call (no paper) is untouched.
+  const quad = [{ x: 0, y: 0 }, { x: 3000, y: 0 }, { x: 3000, y: 4000 }, { x: 0, y: 4000 }];
+  const free = quadOutputSize(quad, 4200, 3000, 4000);
+  assert.equal(free.width / free.height, 0.75);
+  // Paper-locked: snapped to 210:297 regardless of the 0.75 measured aspect.
+  const locked = quadOutputSize(quad, 4200, 3000, 4000, 'a4');
+  assert.deepEqual(locked, { width: 2828, height: 3999 });
+  assert.ok(Math.abs(locked.width / locked.height - 210 / 297) < 0.0005);
+  // maxSide still caps the preview raster.
+  const prev = quadOutputSize(quad, 820, 3000, 4000, 'a4');
+  assert.ok(Math.max(prev.width, prev.height) <= 830, `${prev.width}x${prev.height}`);
+  assert.ok(Math.abs(prev.width / prev.height - 210 / 297) < 0.004);
+  // Unknown id falls back to free aspect.
+  assert.deepEqual(quadOutputSize(quad, 4200, 3000, 4000, 'auto'), free);
+});
+
+test('fitToSize crops/pads to exact dims without scaling; rotateInPlace keeps dims', () => {
+  const r = createRaster(100, 80, 250, 250, 250);
+  fillRect(r, 10, 10, 20, 20, [10, 10, 10]);
+  const out = fitToSize(r, 96, 96);
+  assert.equal(out.width, 96); assert.equal(out.height, 96);
+  // pixel (10..29, 10..29) of the source → shifted by dx=-2, dy=+8
+  const p = ((20 + 8) * 96 + (20 - 2)) * 4;
+  assert.ok(out.data[p] < 40, 'content kept (centre crop/pad, no resample)');
+  const same = fitToSize(r, 100, 80);
+  assert.equal(same, r);
+  const rot = rotateInPlace(r, 2);
+  assert.equal(rot.width, 100); assert.equal(rot.height, 80);
+});
+
+test('pipeline: paper lock snaps to A4 pixel grid and disables text crop', async () => {
+  // Sheet-shaped source 800×1000 (0.8 aspect — NOT A4-like), text block in the middle.
+  const r = createRaster(800, 1000, 250, 250, 248);
+  fillRect(r, 0, 0, 800, 6, [20, 20, 20]);
+  fillRect(r, 0, 994, 800, 6, [20, 20, 20]);
+  fillRect(r, 0, 0, 6, 1000, [20, 20, 20]);
+  fillRect(r, 794, 0, 6, 1000, [20, 20, 20]);
+  for (let row = 0; row < 10; row++) {
+    const y = 380 + row * 26;
+    for (let x = 240; x < 560; x += 60) fillRect(r, x, y, 46, 10, [25, 25, 30]);
+  }
+  const free = await processPage(r, { filter: 'auto', textCrop: false });
+  assert.equal(free.meta.paper, '');
+  assert.ok(Math.abs(free.raster.width / free.raster.height - 0.8) < 0.005, `${free.raster.width}x${free.raster.height}`);
+  // paper: 'auto' with no quad → no snapping (full frame keeps the camera aspect)
+  const auto = await processPage(r, { filter: 'auto', textCrop: true, paper: 'auto' });
+  assert.equal(auto.meta.paper, '');
+  assert.equal(auto.meta.textTrimmed, true, 'auto without a quad behaves exactly like before');
+  // Explicit A4: exact A4 ratio, text crop skipped, dpi derived from 297 mm.
+  const a4 = await processPage(r, { filter: 'auto', textCrop: true, paper: 'a4' });
+  assert.equal(a4.meta.paper, 'a4');
+  assert.equal(a4.meta.textTrimmed, false);
+  assert.ok(Math.abs(a4.raster.width / a4.raster.height - 210 / 297) < 0.002, `${a4.raster.width}x${a4.raster.height}`);
+  const dpi = Math.round(a4.dpi);
+  assert.ok(dpi >= 30 && Math.abs(a4.dpi - dpi) < 0.5, `dpi ${a4.dpi}`);
+  assert.ok(Math.abs(Math.max(a4.raster.width, a4.raster.height) - dpi * 297 / 25.4) <= 1);
+  // original filter also respects paper
+  const orig = await processPage(r, { filter: 'original', paper: 'a4', textCrop: true });
+  assert.equal(orig.meta.paper, 'a4');
+  assert.ok(Math.abs(orig.raster.width / orig.raster.height - 210 / 297) < 0.002);
+  // non-square paper in landscape mode swaps dims
+  const land = await processPage(r, { filter: 'auto', paper: 'a4', rotation: 1 });
+  assert.ok(land.raster.width > land.raster.height, `${land.raster.width}x${land.raster.height}`);
+  assert.ok(Math.abs(land.raster.width / land.raster.height - 297 / 210) < 0.002);
+  // unknown id → free aspect
+  assert.equal(PAPER_SIZES.a4.short, 210);
 });

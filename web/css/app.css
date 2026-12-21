@@ -559,6 +559,10 @@ h1, h2, h3, h4, p { margin: 0; }
 .act-chip:active { transform: scale(0.96); }
 .act-chip.toggle.on { background: var(--brand-soft); border-color: rgba(37, 99, 235, 0.32); color: var(--brand); }
 .act-chip.danger { color: var(--danger); }
+.act-chip.is-locked { opacity: 0.45; }
+.option-row.on { border-color: var(--brand); background: var(--brand-soft); }
+.option-row.on .option-text b { color: var(--brand); }
+.paper-list { max-height: 56vh; overflow-y: auto; }
 
 .thumbs-bar {
   flex-shrink: 0; background: var(--bg); border-top: 1px solid var(--border);

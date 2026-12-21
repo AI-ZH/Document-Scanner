@@ -100,6 +100,68 @@ function helveticaWidth(text, fontSize) {
   return (w / 1000) * fontSize;
 }
 
+/**
+ * Put OCR words into human reading order so that copying a selection (or a
+ * screen reader) yields continuous text instead of Tesseract's block order,
+ * which can interleave words of the same visual line.
+ *
+ * Words are clustered into visual lines by vertical overlap of their boxes
+ * (robust against mixed font sizes on one line), lines are read top→bottom
+ * and words inside a line left→right.
+ *
+ * @param {Array<{text:string,x0:number,y0:number,x1:number,y1:number}>} items
+ * @returns {Array<{text:string,x0:number,y0:number,x1:number,y1:number}>}
+ */
+function sortTextItems(items) {
+  const words = [];
+  for (const t of items || []) {
+    const text = String(t.text || '').replace(/[\u0000-\u001f]/g, ' ').trim();
+    if (!text || !(t.x1 > t.x0) || !(t.y1 > t.y0)) continue;
+    words.push({ text, x0: t.x0, y0: t.y0, x1: t.x1, y1: t.y1, yc: (t.y0 + t.y1) / 2, h: t.y1 - t.y0 });
+  }
+  if (words.length < 2) return words.map((w) => ({ text: w.text, x0: w.x0, y0: w.y0, x1: w.x1, y1: w.y1 }));
+  words.sort((a, b) => a.yc - b.yc || a.x0 - b.x0);
+  const JOIN = 0.45, MERGE = 0.5;
+  const lines = [];
+  for (const w of words) {
+    let host = null, bestOv = 0;
+    for (let i = lines.length - 1; i >= 0 && i >= lines.length - 6; i--) {
+      const L = lines[i];
+      const ov = Math.min(w.y1, L.y1) - Math.max(w.y0, L.y0);
+      if (ov <= 0) continue;
+      const ratio = ov / Math.min(w.h, L.y1 - L.y0);
+      if (ratio >= JOIN && ratio > bestOv) { host = L; bestOv = ratio; }
+    }
+    if (host) {
+      host.items.push(w);
+      host.y0 = Math.min(host.y0, w.y0);
+      host.y1 = Math.max(host.y1, w.y1);
+    } else {
+      lines.push({ y0: w.y0, y1: w.y1, items: [w] });
+    }
+  }
+  const mid = (L) => (L.y0 + L.y1) / 2;
+  lines.sort((a, b) => mid(a) - mid(b));
+  // Second pass: merge neighbouring bands that still overlap strongly.
+  for (let i = 0; i < lines.length - 1;) {
+    const A = lines[i], B = lines[i + 1];
+    const ov = Math.min(A.y1, B.y1) - Math.max(A.y0, B.y0);
+    if (ov > 0 && ov / Math.min(A.y1 - A.y0, B.y1 - B.y0) >= MERGE) {
+      A.items.push(...B.items);
+      A.y0 = Math.min(A.y0, B.y0);
+      A.y1 = Math.max(A.y1, B.y1);
+      lines.splice(i + 1, 1);
+    } else i++;
+  }
+  lines.sort((a, b) => mid(a) - mid(b));
+  const out = [];
+  for (const L of lines) {
+    L.items.sort((a, b) => a.x0 - b.x0);
+    for (const w of L.items) out.push({ text: w.text, x0: w.x0, y0: w.y0, x1: w.x1, y1: w.y1 });
+  }
+  return out;
+}
+
 const A4 = { width: 595.28, height: 841.89 };
 
 export class PdfBuilder {
@@ -211,25 +273,29 @@ export class PdfBuilder {
       ops.push(`${f(p.drawW)} 0 0 ${f(p.drawH)} ${f(p.offX)} ${f(p.offY)} cm`);
       ops.push('/Im0 Do');
       ops.push('Q');
-      if (p.textItems.length) {
+      const items = sortTextItems(p.textItems);
+      if (items.length) {
         ops.push('BT');
         ops.push('3 Tr'); // invisible text
-        for (const t of p.textItems) {
-          const text = (t.text || '').replace(/[\u0000-\u001f]/g, ' ').trim();
-          if (!text) continue;
+        for (const t of items) {
+          const text = t.text;
           const ascii = isAsciiPrintable(text);
-          // bounding box → page coordinates
+          // OCR box (normalized, y grows downward) → PDF user space (y grows up).
           const X = p.offX + t.x0 * p.drawW;
-          const Ytop = p.offY + (1 - t.y1) * p.drawH;
-          const Ybot = p.offY + (1 - t.y0) * p.drawH;
+          const boxBottom = p.offY + (1 - t.y1) * p.drawH;
+          const boxTop = p.offY + (1 - t.y0) * p.drawH;
           const boxW = Math.max(0.5, (t.x1 - t.x0) * p.drawW);
-          const boxH = Math.max(1, Ybot - Ytop);
-          if (X > p.pageW || Ybot < 0 || X + boxW < 0 || Ytop > p.pageH) continue;
-          const fontSize = Math.max(1, boxH * 1.02);
+          const boxH = Math.max(1, boxTop - boxBottom);
+          if (X > p.pageW || boxTop < 0 || X + boxW < 0 || boxBottom > p.pageH) continue;
+          // Em size ≈ box height. Baselines sit ~0.2 em above the box bottom
+          // (Latin descenders −0.21 em / CJK ink −0.1 em hug the box bottom),
+          // so selection highlights cover the visible words instead of the
+          // line above.
+          const fontSize = Math.min(boxH, 400);
           const natural = ascii ? helveticaWidth(text, fontSize) : text.length * fontSize;
           let hScale = boxW / Math.max(0.01, natural);
-          hScale = Math.max(0.25, Math.min(4, hScale));
-          const baseY = Ybot - boxH * 0.16;
+          hScale = Math.max(0.35, Math.min(3, hScale));
+          const baseY = boxBottom + boxH * 0.2;
           const fontRes = ascii ? '/F1' : '/F2';
           ops.push(`${fontRes} ${f(fontSize)} Tf`);
           ops.push(`${f(hScale)} 0 0 1 ${f(X)} ${f(baseY)} Tm`);
@@ -353,4 +419,4 @@ function buildToUnicodeCMap(codes) {
   return lines.join('\n');
 }
 
-export { A4, isAsciiPrintable, deflate };
+export { A4, isAsciiPrintable, deflate, sortTextItems };

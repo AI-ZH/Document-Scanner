@@ -117,3 +117,51 @@ test('PdfBuilder: multi-page, JPEG + gray images, invisible bilingual text layer
   assert.equal(res.metadata.title, '测试文档 Test');
   assert.ok(res.pypdf_text_len > 10);
 });
+test('sortTextItems puts words into reading order (rows top→bottom, words left→right)', async () => {
+  const { sortTextItems } = await import('../web/js/export/pdf-writer.js');
+  // Simulates Tesseract's block order: title split across blocks, a word from
+  // row 2 emitted before row 1 finished.
+  const raw = [
+    { text: '合同', x0: 0.52, y0: 0.105, x1: 0.60, y1: 0.155 },
+    { text: '甲方', x0: 0.10, y0: 0.20, x1: 0.20, y1: 0.24 },
+    { text: '档扫描服务', x0: 0.10, y0: 0.10, x1: 0.50, y1: 0.16 },
+    { text: '乙方', x0: 0.10, y0: 0.28, x1: 0.20, y1: 0.32 },
+    { text: 'PartyA', x0: 0.21, y0: 0.205, x1: 0.30, y1: 0.235 },
+  ];
+  const sorted = sortTextItems(raw).map((w) => w.text);
+  assert.deepEqual(sorted, ['档扫描服务', '合同', '甲方', 'PartyA', '乙方']);
+});
+
+test('text layer is drawn on top of the printed words (baseline inside OCR box)', async () => {
+  if (!hasPythonTools()) { console.warn('python verify tools missing — skipping'); return; }
+  const W = 600, H = 800;
+  const gray = new Uint8Array(W * H).fill(255);
+  const words = [
+    { text: 'QUARTERLY', x0: 0.12, y0: 0.10, x1: 0.50, y1: 0.135 },
+    { text: '文档扫描服务合同', x0: 0.12, y0: 0.22, x1: 0.72, y1: 0.27 },
+    { text: '双层PDF', x0: 0.12, y0: 0.40, x1: 0.42, y1: 0.435 },
+  ];
+  for (const w of words) {
+    for (let y = Math.round(w.y0 * H); y < Math.round(w.y1 * H); y++) {
+      for (let x = Math.round(w.x0 * W); x < Math.round(w.x1 * W); x++) gray[y * W + x] = 0;
+    }
+  }
+  const pdf = new PdfBuilder({ title: 'align' });
+  pdf.addPage({ image: { kind: 'gray', bytes: gray, width: W, height: H }, dpi: 100, textItems: words });
+  const file = path.join(OUT, 'text-align.pdf');
+  fs.writeFileSync(file, await pdf.build());
+  let out;
+  try {
+    out = execFileSync('python3', [path.join(ROOT, 'tools', 'verify_pdf.py'), file, JSON.stringify(['双层PDF']), '--align'], { encoding: 'utf8' });
+  } catch (e) {
+    console.error(e.stdout || '');
+    throw new Error('verify_pdf.py --align failed: ' + (e.stderr || ''));
+  }
+  const res = JSON.parse(out);
+  const al = res.page_info[0].text_align;
+  // Old writer placed the baseline at the box TOP → text sat one line above
+  // the ink (center_hit ≈ 0). Fixed writer: every word box sits on dark ink.
+  assert.ok(al.center_hit >= 0.9, `center_hit ${al.center_hit}`);
+  assert.ok(al.ink_cov >= 0.9, `ink_cov ${al.ink_cov}`);
+  assert.equal(res.ok, true);
+});

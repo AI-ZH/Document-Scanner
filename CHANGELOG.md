@@ -2,6 +2,74 @@
 
 All notable changes to **Document Scanner** are documented here.
 
+## v2.5.0 — 2026-12-21
+
+"Paper-aware scans + copyable OCR" release: an A4 sheet comes out as an A4 sheet, and
+the invisible OCR text layer sits exactly on the printed words.
+
+### Added — paper size (智能识别纸张尺寸，可手动修改)
+- **`PAPER_SIZES` / `paperSize()` / `matchPaper(aspect, tol)`** (`web/js/cv/geometry.js`):
+  ISO A3/A4/A5/B5, Chinese 16K, US Letter and Legal. `matchPaper()` maps a rectified
+  page aspect (normalised to ≤ 1) to the closest paper: A4 at ±4.5 %, Letter at ±2.5 %
+  and Legal at ±3.5 % — tight enough that a 3:4 photo (0.75, only 2.9 % from Letter)
+  and a 3:5 photo (0.6) stay un-snapped. Anything below 0.3 returns no match.
+- **`paperOutputSize(paper, longPx, landscape)`** chooses the nearest round DPI
+  (long side ÷ 11.69 in for A4) and rounds the page to the exact paper grid:
+  A4 from a 3508 px long side → 2480×3508 (300 DPI), from 2341 px → 1654×2339 (200 DPI).
+- **`quadOutputSize(quad, maxSide, imgW, imgH, paper)`** forwards the paper to the
+  rectifier, so the warp itself lands on the paper grid instead of an arbitrary aspect;
+  `fitToSize()` (centre-crop / pad, never stretch) and `rotateInPlace()` finish the job:
+  deskew rotates about the centre while the raster keeps its paper dimensions, and the
+  final page is fitted to the exact A4 canvas.
+- **Pipeline**: `processPage(src, { …, paper })` — `'auto'` (default in the app) matches
+  the detected quad against A4 / Letter / Legal and snaps to that paper when it is within
+  tolerance; `'none'` keeps the previous behaviour; an explicit id (a4, a5, b5, k16, a3,
+  letter, legal) forces that paper regardless of the photo. Under a paper lock the
+  text-adaptive crop is skipped (a trimmed sheet is no longer a full sheet) and every
+  filter — including Original — is emitted on the paper grid. `meta.paper` reports the
+  paper that was applied.
+- **Editor UI** — new chip **Paper · Auto detect / A4 / …** next to Text crop opens a
+  *Paper size* sheet: **Auto detect / Original ratio / A4 / A5 / B5 / 16K / Letter /
+  Legal / A3**. Picking a paper reprocesses the page on the spot, the size line in the
+  header shows `A4 · 1654×2339 · 200 DPI`, and **Text crop** turns grey with a lock
+  icon (tapping it explains why). The choice is stored per page (`page.paper`) and
+  survives reloads / re-processing; snapping the sheet also follows rotation.
+- **Size line appears immediately (fix)** — the header line (`A4 · 1654×2339 · 200 DPI`)
+  is now inserted by `syncEditorControls()` as soon as the page has finished processing;
+  before it was only rendered if the page happened to be ready when the editor mounted.
+
+### Fixed — OCR text layer could not be selected or copied
+- **Wrong baseline in `pdf-writer.js`.** Each OCR word was placed at
+  `baseY = boxTop − boxH × 0.16`, where the variable actually held the *top* edge of the
+  OCR box in PDF (bottom-up) coordinates. The whole invisible text layer was therefore
+  drawn about one text line **above** the printed words — every engine could extract the
+  text (so "the file has text"), but a long-press / drag selection snapped to blank
+  paper or the previous line, which reads as "text cannot be copied".
+  Words are now anchored at the box bottom: `baseY = offY + (1 − y1) × drawH + boxH × 0.2`.
+- **Saner font sizes** — `fontSize` was `boxH × 1.02` … in practice ranging from 3.3 pt
+  to 99 pt for one page of 9 pt text; it is now `min(boxH, 400)` with the horizontal
+  scale clamped to 0.35–3, so the invisible glyphs match the print.
+- **Reading order** — new `sortTextItems()` groups words into lines by vertical overlap,
+  sorts lines top-to-bottom and words left-to-right, joins words with a space when the
+  gap exceeds 0.45 of the overlap and lets wrapped lines rejoin at ≥ 0.5 overlap. Copied
+  text now reads "QUARTERLY ARCHIVE REPORT …" instead of tesseract's block order.
+- **Verification** — `tools/verify_pdf.py` gained `--align`: it renders each page with
+  MuPDF and measures how many word boxes have their centre on ink (`center_hit`) and how
+  much ink they cover (`ink_cov`). Before the fix the shipped `e2e-ocr.pdf` has
+  center_hit 0.086 / 0.068 and ink_cov 0.231 / 0.484; after it 0.843 / 0.902 and
+  0.381 / 0.945 (page 1 / page 2). E2E now exports with `--align` and asserts
+  `center_hit ≥ 0.6`, `ok`, and that the title is extracted in order; 2 new unit tests
+  (line grouping; a synthetic page whose words must land on the ink, center_hit ≥ 0.9).
+
+### Measured
+- Paper lock on the `photo_fullframe` A4 sample (1920×2600 capture, quad aspect 0.7385):
+  Original ratio → 2022×2287 (0.884), A4 → 1827×2584 (0.7070, 221 DPI).
+- E2E editor flow: a 0.96-aspect form is **not** snapped (auto); pinning A4 yields
+  769×1087 at a round 93 DPI with the header `A4 · 769×1087 · 93 DPI` and a locked Text
+  crop chip; Original ratio restores 984×950 with text crop back on; Auto restores again.
+- OCR alignment: word-box centre hit rate 8.6 % / 6.8 % → 84.3 % / 90.2 %, ink coverage
+  23.1 % / 48.4 % → 38.1 % / 94.5 %; 55 unit tests, 77 E2E checks pass.
+
 ## v2.4.0 — 2026-12-21
 
 "Scanner-grade enhancement" release: pure white paper, black crisp ink, clean B&W.

@@ -13,6 +13,8 @@ Capture pages with the camera (or import photos), let the app find the paper edg
 | ![Home](docs/screenshots/home.png) | ![Live scanner](docs/screenshots/scanner.png) | ![Editor](docs/screenshots/editor.png) | ![B&W](docs/screenshots/bw.png) |
 | **Adjust corners** | **Export (OCR double-layer PDF)** | **Done** | **中文界面** |
 | ![Crop editor](docs/screenshots/crop.png) | ![Export sheet](docs/screenshots/export.png) | ![Export done](docs/screenshots/export-done.png) | ![Chinese UI](docs/screenshots/editor-zh.png) |
+| **Paper size (v2.5)** | **Paper · A4** | | |
+| ![Paper size](docs/screenshots/paper-sheet.png) | ![A4 locked](docs/screenshots/paper-a4.png) | | |
 
 <p align="center"><sub>English & 简体中文 UI are both built in — switch with one tap (🌐) or follow your system language.</sub></p>
 
@@ -44,6 +46,7 @@ Capture pages with the camera (or import photos), let the app find the paper edg
 - **Edge / black-border cleanup** — trims residual dark borders after warping and whitens anti-aliased edge fringes; toggle it on/off per page.
 - **Opens instantly (v2.1)** — opening a freshly captured page never blocks behind a full-screen spinner: the page thumbnail is on screen on the first frame, a real 760 px preview (decoded already downscaled, no full-resolution pixel buffer allocated) paints about half a second later, and the full-resolution result replaces it and is saved. The only indicator is a slim progress bar at the top of the preview.
 - **Scanner-grade enhancement (v2.4)** — illumination is flattened with a per-channel morphological background estimate (closing ≈ 1/30 of the long side, bilinear gain up to 6×) so lamp fall-off, warm casts and deep hand shadows vanish while colour is kept; a paper-likeness gate keeps a dark desk dark in uncropped photos. A black/white tone curve then maps the dominant paper level to pure white and ink to black, and an unsharp pass keeps strokes crisp. Measured on a real archive-table photo: paper brightness p25 237 → 253, pixels > 245 from 51 % to 87 %.
+- **Paper size lock (v2.5)** — an A4 sheet comes out as an A4 sheet. **Paper · Auto detect** matches the rectified page aspect against A4 (±4.5 %), Letter (±2.5 %) and Legal (±3.5 %) and snaps a match to the exact paper grid at the nearest round DPI (A4 from a 3508 px long side → 2480×3508, 300 DPI); a 3:4 phone photo (0.75) is deliberately left un-snapped. Tap the chip to open the *Paper size* sheet and pick **Auto detect / Original ratio / A4 / A5 / B5 / 16K / Letter / Legal / A3** — the page is reprocessed on the spot, the header shows `A4 · 1654×2339 · 200 DPI`, and while a paper is locked the **Text crop** chip is locked too (trimming blank margins is what turned a full A4 sheet into 889×1527 before). The choice is per page and remembered.
 - **5 page filters** — every one of them is a single tap away and renders in place, without a blocking progress overlay:
   | Filter | What it does |
   | --- | --- |
@@ -56,7 +59,7 @@ Capture pages with the camera (or import photos), let the app find the paper edg
 
 ### 📄 Export
 - **PDF** — one multi-page PDF from any number of pages. Page size *Fit to image*, *A4* or *Letter*; quality *Standard* / *High*; custom file name.
-- **Searchable double-layer PDF (OCR)** — tesseract.js (WASM) runs locally and writes an **invisible text layer** above each page image, so the PDF looks identical to the scan but is searchable, selectable and copyable in any PDF reader. OCR languages: **Chinese + English**, English, or 简体中文. OCR results are cached per page, so re-exporting is instant.
+- **Searchable double-layer PDF (OCR)** — tesseract.js (WASM) runs locally and writes an **invisible text layer** above each page image, so the PDF looks identical to the scan but is searchable, selectable and copyable in any PDF reader. Every word is anchored at the bottom of its OCR box with the box's own height as font size, and the text stream is emitted in reading order (lines top-to-bottom, words left-to-right), so a drag selection lands on the printed words and copied paragraphs come out in order (v2.5). OCR languages: **Chinese + English**, English, or 简体中文. OCR results are cached per page, so re-exporting is instant.
 - **Images** — export pages as JPG or PNG, all pages as a ZIP or just the current page.
 - **Save / Share** — in the browser the file downloads (or uses the Web Share API); in the Android app it is written to **Downloads** via MediaStore or opened in the system share sheet.
 
@@ -141,12 +144,12 @@ Gradle copies `web/` into `android/app/src/main/assets/www` automatically before
 ## Testing
 
 ```bash
-npm test                           # 36 Node unit tests: CV pipeline, quad trust guard, camera-device ranking, zoom stops/slider, PDF writer, ZIP
+npm test                           # 55 Node unit tests: CV pipeline, quad trust guard, paper matching/grid, camera-device ranking, zoom stops/slider, PDF writer + text alignment, ZIP
 npm run e2e                        # Playwright E2E in headless Chromium (see below)
 ```
 - **Unit tests** (`tests/cv.test.mjs`, `tests/crop-decision.test.mjs`, `tests/pdf.test.mjs`, …) run the real pipeline on synthetic fixtures (`tests/fixtures/`, generated by `tools/make_samples.py`) and check corner accuracy, skew correction, crop-repair decisions, and PDF structure/ZIP CRCs.
-- **PDF verification** — `tools/verify_pdf.py` opens exported PDFs with two independent parsers (PyMuPDF + pypdf) and asserts page count, image layer and that Chinese + English search terms are found with coordinates.
-- **E2E** (`tests/e2e/run_e2e.py`) drives the real app in a 390×844 mobile viewport: imports photos → verifies auto-detection against ground truth and default text-adaptive crop → toggles **Text crop** and **Auto crop** off/on → switches to B&W and checks it renders bilevel without a blocking overlay → drags a corner with the loupe and applies → exports an OCR double-layer PDF (Chinese + English terms searched with PyMuPDF) → exports a ZIP of images → switches UI to Chinese → opens settings → scans through a fake camera video device (live quad, filter presets, zoom chips plus a stepless slider, digital zoom scaling the preview and cropping captures, unsafe zoomed quads falling back to a full frame with the manual-review banner, Auto crop off stopping the timer, auto-capture chip, shutter, Done, multi-page doc). Screenshots in `docs/screenshots/` are produced by this run.
+- **PDF verification** — `tools/verify_pdf.py` opens exported PDFs with two independent parsers (PyMuPDF + pypdf) and asserts page count, image layer and that Chinese + English search terms are found with coordinates. With `--align` it also renders every page and checks that the invisible OCR word boxes sit on the ink (`center_hit` ≥ 0.6 per page, `ink_cov` reported), which is what makes a selection land on the printed text.
+- **E2E** (`tests/e2e/run_e2e.py`) drives the real app in a 390×844 mobile viewport: imports photos → verifies auto-detection against ground truth and default text-adaptive crop → toggles **Text crop** and **Auto crop** off/on → pins the page to **A4** in the Paper size sheet (aspect 210:297, round DPI, Text crop locked) and back to Original ratio/Auto → switches to B&W and checks it renders bilevel without a blocking overlay → drags a corner with the loupe and applies → exports an OCR double-layer PDF (Chinese + English terms searched with PyMuPDF, text-layer alignment verified with `verify_pdf.py --align`, title extracted in reading order) → exports a ZIP of images → switches UI to Chinese → opens settings → scans through a fake camera video device (live quad, filter presets, zoom chips plus a stepless slider, digital zoom scaling the preview and cropping captures, unsafe zoomed quads falling back to a full frame with the manual-review banner, Auto crop off stopping the timer, auto-capture chip, shutter, Done, multi-page doc). Screenshots in `docs/screenshots/` are produced by this run.
 
 ---
 

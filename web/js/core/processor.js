@@ -7,7 +7,7 @@
  */
 import { detectQuad } from '../cv/detect.js';
 import { processPage, fullQuad, isBilevelFilter } from '../cv/pipeline.js';
-import { warpPerspective, quadOutputSize, rotate90, orderCorners, clampQuad } from '../cv/geometry.js';
+import { warpPerspective, quadOutputSize, rotate90, orderCorners, clampQuad, quadAspect, matchPaper, paperSize } from '../cv/geometry.js';
 import { store } from './store.js';
 import { uid, decodeImage, decodeImageScaled, rasterToCanvas } from './util.js';
 import { repairQuad } from './crop-decision.js';
@@ -91,32 +91,48 @@ async function sourceRaster(doc, page) {
  * Rectified page raster (perspective + rotation) at the stored page size.
  * Reused across filter/toggle changes; only corners/rotation invalidate it.
  */
+/**
+ * Resolve the page's paper preference into a paper id (or null).
+ *   page.paper: 'auto' (default) | 'none' | a PAPER_SIZES id
+ * 'auto' only matches when a real detected quad exists — a full-frame photo
+ * keeps the camera's aspect ratio.
+ * `quad` is in the coordinate space of an image of size imgW × imgH.
+ */
+export function resolvePaper(page, quad, imgW, imgH) {
+  const pref = (page && page.paper) ?? 'auto';
+  if (pref === 'none' || pref === '') return null;
+  if (pref !== 'auto') return paperSize(pref) ? pref : null;
+  if (!quad || quad.length !== 4 || !(imgW > 0) || !(imgH > 0)) return null;
+  const q = clampQuad(orderCorners(quad), imgW, imgH);
+  return matchPaper(quadAspect(q, imgW, imgH));
+}
+
 /** Perspective-correct + rotate `src` (already at the right resolution) for `page`. */
-function warpAndRotate(src, page, quad, maxSide) {
+function warpAndRotate(src, page, quad, maxSide, paperId = null) {
   const q = quad && quad.length === 4
     ? clampQuad(orderCorners(quad), src.width, src.height)
     : fullQuad(src.width, src.height);
-  const size = quadOutputSize(q, maxSide, src.width, src.height);
+  const size = quadOutputSize(q, maxSide, src.width, src.height, paperId);
   let raster = warpPerspective(src, q, size.width, size.height);
   const rot = (((page.rotation || 0) % 4) + 4) % 4;
   if (rot) raster = rotate90(raster, rot);
   return { raster, q };
 }
 
-function rectifiedRaster(doc, page, src, quad, maxSide) {
+function rectifiedRaster(doc, page, src, quad, maxSide, paperId = null) {
   const key = pageKey(doc.id, page.id);
   const q = quad && quad.length === 4
     ? clampQuad(orderCorners(quad), page.srcW, page.srcH)
     : fullQuad(page.srcW, page.srcH);
-  const size = quadOutputSize(q, maxSide, page.srcW, page.srcH);
+  const size = quadOutputSize(q, maxSide, page.srcW, page.srcH, paperId);
   const sig = [
     page.srcW, page.srcH, size.width, size.height,
-    page.rotation || 0,
+    page.rotation || 0, paperId || '',
     ...q.map((p) => `${Math.round(p.x)},${Math.round(p.y)}`),
   ].join('|');
   const hit = WARP_CACHE.get(key);
   if (hit && hit.key === sig) { touch(WARP_CACHE, key, hit); return hit.raster; }
-  const { raster } = warpAndRotate(src, page, q, maxSide);
+  const { raster } = warpAndRotate(src, page, q, maxSide, paperId);
   touch(WARP_CACHE, key, { key: sig, raster });
   return raster;
 }
@@ -253,7 +269,7 @@ function borderPaperRatio(canvas) {
 
 /** Create a new page record for a doc from a raw photo blob. */
 export async function createPageFromPhoto(blob, {
-  filter = 'auto', autoDeskew = true, trimBorder = true, autoCrop = true, textCrop = true,
+  filter = 'auto', autoDeskew = true, trimBorder = true, autoCrop = true, textCrop = true, paper = 'auto',
 } = {}) {
   const src = await normalizeSourceBlob(blob);
   const page = {
@@ -267,6 +283,7 @@ export async function createPageFromPhoto(blob, {
     trimBorder,
     autoCrop: autoCrop !== false,   // use detected corners to crop the page
     textCrop: textCrop !== false,   // trim blank margins around the text block
+    paper,                          // 'auto' | 'none' | PAPER_SIZES id
     outW: 0, outH: 0, dpi: 0, skew: 0,
     bilevel: false,
     thumb: '',
@@ -368,7 +385,8 @@ export async function previewThumb(raster, quad, page, srcW, srcH, maxSize = 148
   const q = quad && quad.length === 4
     ? quad.map((p) => ({ x: p.x * kx, y: p.y * ky }))
     : null;
-  const { raster: warped } = warpAndRotate(raster, page, q, maxSize);
+  const paperId = resolvePaper(page, q, raster.width, raster.height);
+  const { raster: warped } = warpAndRotate(raster, page, q, maxSize, paperId);
   const res = await processPage(warped, {
     quad: null,
     rectified: true,
@@ -377,6 +395,7 @@ export async function previewThumb(raster, quad, page, srcW, srcH, maxSize = 148
     trimBorder: page.trimBorder !== false,
     autoDeskew: page.autoDeskew !== false,
     textCrop: page.textCrop !== false,
+    paper: paperId || 'none',
   });
   const url = rasterToThumb(res.raster, maxSize);
   res.raster.data = null;
@@ -421,7 +440,8 @@ export async function processStoredPage(doc, page, opts = {}) {
   }
 
   const maxSide = opts.maxSide ?? PROC_MAX_SIDE;
-  const base = rectifiedRaster(doc, page, src, quad, maxSide);
+  const paperId = resolvePaper(page, quad, page.srcW, page.srcH);
+  const base = rectifiedRaster(doc, page, src, quad, maxSide, paperId);
   const raster = cloneRaster(base);
 
   const res = await processPage(raster, {
@@ -432,6 +452,7 @@ export async function processStoredPage(doc, page, opts = {}) {
     trimBorder: page.trimBorder !== false,
     autoDeskew: page.autoDeskew !== false,
     textCrop: page.textCrop !== false,
+    paper: paperId || 'none',
   }, (stage) => { if (opts.onStage) opts.onStage(stage); });
 
   // Hand the fresh bitmap to the caller before encoding: the editor can show
@@ -447,6 +468,7 @@ export async function processStoredPage(doc, page, opts = {}) {
   page.dpi = Math.round(res.dpi * 100) / 100;
   page.skew = res.meta.skew;
   page.textTrimmed = !!res.meta.textTrimmed;
+  page.paperSize = res.meta.paper || '';
   page.bilevel = bilevel;
   page.cropped = !!quad;
   page.cropSource = quad ? (page.cornersManual ? 'manual' : (page.cropSource === 'live' ? 'live' : 'still')) : 'none';
@@ -492,7 +514,8 @@ export async function processStoredPageQuick(doc, page, { maxSide = 760, onRaste
       ? fixed.quad.map((p) => ({ x: p.x * (bw / page.srcW), y: p.y * (bh / page.srcH) }))
       : null;
   }
-  const { raster } = warpAndRotate(src, page, quad, maxSide);
+  const paperId = resolvePaper(page, quad, bw, bh);
+  const { raster } = warpAndRotate(src, page, quad, maxSide, paperId);
   src.data = null;
 
   const res = await processPage(raster, {
@@ -501,6 +524,7 @@ export async function processStoredPageQuick(doc, page, { maxSide = 760, onRaste
     trimBorder: page.trimBorder !== false,
     autoDeskew: page.autoDeskew !== false,
     textCrop: page.textCrop !== false,
+    paper: paperId || 'none',
   });
   if (onRaster) { try { onRaster(res.raster); } catch (e) { /* display only */ } }
   res.raster.data = null;

@@ -127,8 +127,72 @@ export function quadAspect(quad, imgW, imgH, focal = ASSUMED_FOCAL) {
   return Math.sqrt(m1 / m2);
 }
 
+/**
+ * Known paper formats in millimetres (portrait: short edge × long edge).
+ * The IDs are persisted on page records (`page.paper`), so keep them stable.
+ */
+export const PAPER_SIZES = {
+  a3: { name: 'A3', short: 297, long: 420 },
+  a4: { name: 'A4', short: 210, long: 297 },
+  a5: { name: 'A5', short: 148, long: 210 },
+  b5: { name: 'B5', short: 176, long: 250 },
+  k16: { name: '16K', short: 185, long: 260 },
+  letter: { name: 'Letter', short: 215.9, long: 279.4 },
+  legal: { name: 'Legal', short: 215.9, long: 355.6 },
+};
+
+/** Paper definition for an id, or null for 'auto' / 'none' / unknown ids. */
+export function paperSize(id) {
+  return id && Object.prototype.hasOwnProperty.call(PAPER_SIZES, id) ? PAPER_SIZES[id] : null;
+}
+
+// Aspect fingerprints used for automatic detection. A3/A4/A5/B5/16K are so
+// close (0.70–0.71) that they are intentionally reported as A4 — the pixel
+// output is identical — and the user can switch the label manually.
+const PAPER_MATCH = [
+  // [id, short/long, tolerance] — Letter is only 3 % away from a 3:4 phone
+  // photo (0.75) and Legal from 3:5, so their tolerances are tighter.
+  ['a4', 210 / 297, 0.045],
+  ['letter', 215.9 / 279.4, 0.025],
+  ['legal', 215.9 / 355.6, 0.035],
+];
+
+/**
+ * Match a measured width/height aspect ratio to a standard paper format.
+ * Accepts portrait or landscape input. `tol` is the relative error allowed
+ * (0.045 = ±4.5 %), tight enough that a 4:5 phone photo (0.8) or a 3:4 photo
+ * (0.75) is not mistaken for A4 (0.707).
+ * @returns {string|null} paper id or null
+ */
+export function matchPaper(aspect, tol = 0) {
+  if (!(aspect > 0) || !Number.isFinite(aspect)) return null;
+  const a = aspect > 1 ? 1 / aspect : aspect;
+  if (a < 0.3) return null;
+  let best = null, bestErr = Infinity;
+  for (const [id, ratio, tolDefault] of PAPER_MATCH) {
+    const t = tol > 0 ? tol : tolDefault;
+    const err = Math.abs(a - ratio) / ratio;
+    if (err <= t && err < bestErr) { best = id; bestErr = err; }
+  }
+  return best;
+}
+
+/**
+ * Pixel size of a known paper format: the measured long edge is converted to
+ * a round DPI for that paper, and both edges are derived from it (A4 @300 DPI
+ * = 2480×3508, @200 DPI = 1654×2339). Returns null for unknown ids.
+ */
+export function paperOutputSize(paper, longPx, landscape = false) {
+  const pd = paperSize(paper);
+  if (!pd || !(longPx > 0)) return null;
+  const dpi = Math.max(30, Math.round(longPx / (pd.long / 25.4)));
+  const lPx = Math.max(2, Math.round((pd.long / 25.4) * dpi));
+  const sPx = Math.max(2, Math.round((pd.short / 25.4) * dpi));
+  return landscape ? { width: lPx, height: sPx, dpi } : { width: sPx, height: lPx, dpi };
+}
+
 /** Output size (pixels) that preserves source resolution for the given quad. */
-export function quadOutputSize(quad, maxSide = 4200, imgW = 0, imgH = 0) {
+export function quadOutputSize(quad, maxSide = 4200, imgW = 0, imgH = 0, paper = null) {
   const [tl, tr, br, bl] = quad;
   let w = Math.max(dist(tl, tr), dist(bl, br));
   let h = Math.max(dist(tl, bl), dist(tr, br));
@@ -138,6 +202,14 @@ export function quadOutputSize(quad, maxSide = 4200, imgW = 0, imgH = 0) {
   // photo size is known, recover the true aspect from the homography instead
   // and keep the larger measured edge only as the resolution anchor.
   const aspect = quadAspect(quad, imgW, imgH);
+  if (paperSize(paper)) {
+    // Known paper: snap to the exact physical aspect ratio.
+    const measured = Math.max(w, h);
+    const longPx = maxSide && measured > maxSide ? maxSide : measured;
+    const landscape = Number.isFinite(aspect) && aspect > 0 ? aspect >= 1 : w >= h;
+    const sz = paperOutputSize(paper, longPx, landscape);
+    if (sz) return { width: sz.width, height: sz.height };
+  }
   if (Number.isFinite(aspect) && aspect > 0.12 && aspect < 8) {
     const longPx = Math.max(w, h);
     if (aspect >= 1) { w = longPx; h = longPx / aspect; }
@@ -152,6 +224,27 @@ export function quadOutputSize(quad, maxSide = 4200, imgW = 0, imgH = 0) {
     h = Math.max(2, Math.round(h * k));
   }
   return { width: w, height: h };
+}
+
+/**
+ * Centre-crop or white-pad a raster to an exact size (no resampling, so the
+ * pixels stay sharp). Used to keep a paper-locked page at exactly A4 px when
+ * border clean-up shaved a few edge rows.
+ */
+export function fitToSize(src, outW, outH) {
+  const { width: w, height: h, data } = src;
+  if (w === outW && h === outH) return src;
+  const out = new Uint8ClampedArray(outW * outH * 4).fill(255);
+  const dx = Math.round((outW - w) / 2), dy = Math.round((outH - h) / 2);
+  const xs = Math.max(0, -dx), xe = Math.min(w, outW - dx);
+  if (xe > xs) {
+    for (let y = 0; y < outH; y++) {
+      const sy = y - dy;
+      if (sy < 0 || sy >= h) continue;
+      out.set(data.subarray((sy * w + xs) * 4, (sy * w + xe) * 4), (y * outW + (xs + dx)) * 4);
+    }
+  }
+  return { width: outW, height: outH, data: out };
 }
 
 /**
@@ -265,6 +358,40 @@ export function rotateArbitrary(src, angleDeg) {
     }
   }
   return { width: nw, height: nh, data: out };
+}
+
+/**
+ * Rotate clockwise by a small angle around the canvas centre WITHOUT
+ * expanding the canvas (uncovered corners are white). Paper-locked pages use
+ * this so straightening never changes the page size.
+ */
+export function rotateInPlace(src, angleDeg) {
+  const a = (angleDeg * Math.PI) / 180;
+  const cos = Math.cos(a), sin = Math.sin(a);
+  const { width: w, height: h, data } = src;
+  const out = new Uint8ClampedArray(w * h * 4).fill(255);
+  const cx = (w - 1) / 2, cy = (h - 1) / 2;
+  for (let y = 0; y < h; y++) {
+    const dy = y - cy;
+    for (let x = 0; x < w; x++) {
+      const dx = x - cx;
+      const sx = dx * cos + dy * sin + cx;
+      const sy = -dx * sin + dy * cos + cy;
+      if (sx < 0 || sy < 0 || sx > w - 1 || sy > h - 1) continue; // stays white
+      const x0 = sx | 0, y0 = sy | 0;
+      const x1 = x0 < w - 1 ? x0 + 1 : w - 1;
+      const y1 = y0 < h - 1 ? y0 + 1 : h - 1;
+      const fx = sx - x0, fy = sy - y0;
+      const p00 = (y0 * w + x0) * 4, p10 = (y0 * w + x1) * 4;
+      const p01 = (y1 * w + x0) * 4, p11 = (y1 * w + x1) * 4;
+      const w00 = (1 - fx) * (1 - fy), w10 = fx * (1 - fy), w01 = (1 - fx) * fy, w11 = fx * fy;
+      const q = (y * w + x) * 4;
+      out[q] = data[p00] * w00 + data[p10] * w10 + data[p01] * w01 + data[p11] * w11;
+      out[q + 1] = data[p00 + 1] * w00 + data[p10 + 1] * w10 + data[p01 + 1] * w01 + data[p11 + 1] * w11;
+      out[q + 2] = data[p00 + 2] * w00 + data[p10 + 2] * w10 + data[p01 + 2] * w01 + data[p11 + 2] * w11;
+    }
+  }
+  return { width: w, height: h, data: out };
 }
 
 /**

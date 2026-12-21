@@ -24,6 +24,12 @@ import {
   insetQuad,
   orderCorners,
   clampQuad,
+  quadAspect,
+  paperSize,
+  matchPaper,
+  paperOutputSize,
+  fitToSize,
+  rotateInPlace,
 } from './geometry.js';
 import { estimateSkew } from './deskew.js';
 import { trimToContent } from './content.js';
@@ -52,9 +58,23 @@ export function fullQuad(w, h) {
   return [{ x: 0, y: 0 }, { x: w, y: 0 }, { x: w, y: h }, { x: 0, y: h }];
 }
 
-/** Effective DPI assuming the longer page edge corresponds to A4 (297 mm). */
-export function dpiForRaster(raster) {
-  return Math.max(raster.width, raster.height) / 11.6929;
+/** Effective DPI: the longer page edge mapped to A4 (297 mm) or to `paper`. */
+export function dpiForRaster(raster, paper = null) {
+  const pd = paperSize(paper);
+  const mm = pd ? pd.long : 297;
+  return Math.max(raster.width, raster.height) / (mm / 25.4);
+}
+
+/** Resolve the `opts.paper` preference into a concrete paper id (or null). */
+function resolvePaperOpt(opts, w, h, hasQuad) {
+  const pref = opts.paper ?? 'none';
+  if (pref === 'none' || !pref) return null;
+  if (pref !== 'auto') return paperSize(pref) ? pref : null;
+  // 'auto' only makes sense on a real detected page quad — a full-frame photo
+  // (auto crop off) has the camera's aspect, not a paper's.
+  if (!hasQuad || !opts.quad) return null;
+  const q = clampQuad(orderCorners(opts.quad), w, h);
+  return matchPaper(quadAspect(q, w, h));
 }
 
 async function noop() {}
@@ -72,7 +92,8 @@ async function straighten(raster, stage) {
 
 /**
  * @param {object} source RGBA raster of the original photo
- * @param {object} opts { quad, rotation, filter, trimBorder, autoDeskew, textCrop, preview, maxSide }
+ * @param {object} opts { quad, rotation, filter, trimBorder, autoDeskew, textCrop, preview, maxSide, paper }
+ *        paper: 'none' (default — free aspect) | 'auto' (match the quad) | a PAPER_SIZES id
  * @param {(stage:string)=>Promise|void} [onStage]
  */
 export async function processPage(source, opts = {}, onStage = noop) {
@@ -95,6 +116,13 @@ export async function processPage(source, opts = {}, onStage = noop) {
   // quad must be rotated with it so the output comes out upright. We instead
   // rotate the rectified output afterwards, which is equivalent for 90° steps.
 
+  const hasQuad = !!(opts.quad && opts.quad.length === 4 && !opts.rectified);
+  const paperId = opts.rectified
+    // Callers that already rectified (processor) pass the resolved id through.
+    ? (opts.paper && opts.paper !== 'auto' && opts.paper !== 'none' ? (paperSize(opts.paper) ? opts.paper : null) : null)
+    : resolvePaperOpt(opts, w, h, hasQuad);
+  const paperLocked = !!paperId;
+
   let raster;
   if (opts.rectified) {
     // Caller already warped + rotated (cached between filter changes).
@@ -103,10 +131,18 @@ export async function processPage(source, opts = {}, onStage = noop) {
     quad = fullQuad(raster.width, raster.height);
   } else {
     const maxSide = preview ? 420 : (opts.maxSide ?? MAX_SIDE);
-    const size = quadOutputSize(quad, maxSide, source.width, source.height);
+    const size = quadOutputSize(quad, maxSide, source.width, source.height, paperId);
     await stage('warp');
     raster = warpPerspective(source, quad, size.width, size.height);
     if (rotation) raster = rotate90(raster, rotation);
+  }
+
+  // Paper-locked pages keep the exact paper pixel size through every later
+  // step (deskew rotates in place; the final fit crops/pads white margins).
+  let paperTarget = null;
+  if (paperLocked) {
+    const t = paperOutputSize(paperId, Math.max(raster.width, raster.height), raster.width > raster.height);
+    if (t) paperTarget = { width: t.width, height: t.height };
   }
 
   const meta = {
@@ -115,12 +151,14 @@ export async function processPage(source, opts = {}, onStage = noop) {
     deskewed: false,
     trimmed: false,
     textTrimmed: false,
+    paper: paperId || '',
     quad: quad.map((p) => ({ x: Math.round(p.x), y: Math.round(p.y) })),
   };
 
-  // Text-adaptive crop: trim empty paper margins around the content.
+  // Text-adaptive crop: trim empty paper margins around the content. A
+  // paper-locked page is always the full sheet, so the margins stay.
   const maybeTextCrop = async () => {
-    if (!opts.textCrop) return;
+    if (!opts.textCrop || paperLocked) return;
     const tr = trimToContent(raster, typeof opts.textCrop === 'object' ? opts.textCrop : {});
     if (tr.trimmed) {
       raster = tr.raster;
@@ -131,7 +169,8 @@ export async function processPage(source, opts = {}, onStage = noop) {
 
   if (filter === 'original') {
     await maybeTextCrop();
-    return { raster, filter, dpi: dpiForRaster(raster), meta };
+    if (paperTarget) raster = fitToSize(raster, paperTarget.width, paperTarget.height);
+    return { raster, filter, dpi: dpiForRaster(raster, paperId), meta };
   }
 
   // --- Residual black-border cleanup --------------------------------------
@@ -154,6 +193,18 @@ export async function processPage(source, opts = {}, onStage = noop) {
   const autoDeskew = opts.autoDeskew !== false;
   const finishStraighten = async () => {
     if (!autoDeskew) return;
+    if (paperLocked) {
+      // Rotate inside the sheet: expanding the canvas and trimming back would
+      // change the page size and break the A4 grid.
+      const skew = estimateSkew(raster);
+      if (Math.abs(skew) >= 0.15) {
+        await stage('deskew');
+        raster = rotateInPlace(raster, skew);
+        meta.skew = skew;
+        meta.deskewed = true;
+      }
+      return;
+    }
     const res = await straighten(raster, stage);
     raster = res.raster;
     meta.skew = res.skew;
@@ -205,7 +256,8 @@ export async function processPage(source, opts = {}, onStage = noop) {
   }
 
   await maybeTextCrop();
-  return { raster, filter, dpi: dpiForRaster(raster), meta };
+  if (paperTarget) raster = fitToSize(raster, paperTarget.width, paperTarget.height);
+  return { raster, filter, dpi: dpiForRaster(raster, paperId), meta };
 }
 
 export { detectQuad };

@@ -9,6 +9,7 @@ import {
   rasterToCanvas,
 } from './core/util.js';
 import { FILTERS, fullQuad } from './cv/pipeline.js';
+import { PAPER_SIZES } from './cv/geometry.js';
 import {
   createPageFromPhoto, detectPageCorners, processStoredPage, processStoredPageQuick, drawToCanvas,
   previewThumb,
@@ -23,7 +24,7 @@ import { exportPdf, exportImages } from './export/exporter.js';
 
 /* ------------------------------------------------------------------ state */
 
-const APP_VERSION = '2.4.0';
+const APP_VERSION = '2.5.0';
 const LS_SETTINGS = 'ds.settings';
 const STAGE_TEXT = {
   warp: 'stageWarp', trim: 'stageTrim', enhance: 'stageEnhance',
@@ -50,6 +51,25 @@ let deferredPrompt = null;
 /* ---------------------------------------------------------------- helpers */
 
 const appRoot = () => document.getElementById('app');
+
+/* Paper formats offered in the editor's paper picker (auto + original first). */
+const PAPER_ORDER = ['a4', 'a5', 'b5', 'k16', 'letter', 'legal', 'a3'];
+function paperName(id) {
+  return (id && PAPER_SIZES[id] && PAPER_SIZES[id].name) || String(id || '');
+}
+/** True when the page is locked to a physical paper format (text crop off). */
+function paperLocked(page) {
+  return !!(page && page.paperSize && page.paper !== 'none');
+}
+function paperChipLabel(page) {
+  if (page.paper === 'none') return t('paperNone');
+  if (page.paperSize) return paperName(page.paperSize);
+  return t('paperAuto');
+}
+function metaLine(page) {
+  const base = t('dpiLabel', { w: page.outW, h: page.outH, dpi: Math.round(page.dpi || 0) });
+  return page.paperSize ? `${paperName(page.paperSize)} · ${base}` : base;
+}
 
 function loadSettings() {
   try {
@@ -477,7 +497,7 @@ function editorHtml(doc, idx) {
       <div class="editor-body">
         <div class="editor-meta">
           <span class="pill">${escapeHtml(t('editorPages', { i: idx + 1, n }))}</span>
-          ${page.outW ? `<span class="meta-text">${escapeHtml(t('dpiLabel', { w: page.outW, h: page.outH, dpi: Math.round(page.dpi || 0) }))}</span>` : ''}
+          ${page.outW ? `<span class="meta-text">${escapeHtml(metaLine(page))}</span>` : ''}
         </div>
         ${cropReview ? `
         <button class="crop-review-bar" data-act="editor-crop" type="button">
@@ -494,7 +514,8 @@ function editorHtml(doc, idx) {
         <div class="action-row">
           <button class="act-chip ${cropReview ? 'needs-review' : ''}" data-act="editor-crop">${icon('crop', 18)}<span>${escapeHtml(t('editorAdjust'))}</span></button>
           <button class="act-chip toggle ${autoCropOn ? 'on' : ''}" data-act="editor-autocrop" aria-pressed="${autoCropOn}">${icon('scanLine', 18)}<span>${escapeHtml(t('editorAutoCrop'))}</span></button>
-          <button class="act-chip toggle ${textCropOn ? 'on' : ''}" data-act="editor-textcrop" aria-pressed="${textCropOn}" title="${escapeHtml(t('editorTextCropHint'))}">${icon('fileText', 18)}<span>${escapeHtml(t('editorTextCrop'))}</span></button>
+          <button class="act-chip ${paperLocked(page) ? 'on' : ''}" data-act="editor-paper" title="${escapeHtml(t('editorPaperHint'))}">${icon('fileText', 18)}<span>${escapeHtml(t('editorPaper'))} · ${escapeHtml(paperChipLabel(page))}</span></button>
+          <button class="act-chip toggle ${textCropOn && !paperLocked(page) ? 'on' : ''} ${paperLocked(page) ? 'is-locked' : ''}" data-act="editor-textcrop" aria-pressed="${textCropOn && !paperLocked(page)}" aria-disabled="${paperLocked(page)}" title="${escapeHtml(t('editorTextCropHint'))}">${icon('fileText', 18)}<span>${escapeHtml(t('editorTextCrop'))}</span></button>
           <button class="act-chip" data-act="editor-rotate">${icon('rotateCw', 18)}<span>${escapeHtml(t('editorRotate'))}</span></button>
           <button class="act-chip toggle ${deskewOn ? 'on' : ''}" data-act="editor-deskew" aria-pressed="${deskewOn}">${icon('auto', 18)}<span>${escapeHtml(t('editorDeskew'))}</span></button>
           <button class="act-chip toggle ${borderOn ? 'on' : ''}" data-act="editor-border" aria-pressed="${borderOn}">${icon('layers', 18)}<span>${escapeHtml(t('editorBorder'))}</span></button>
@@ -609,16 +630,34 @@ function syncEditorControls(page) {
     const el = root.querySelector(`.act-chip[data-act="${act}"]`);
     if (el) { el.classList.toggle('on', !!on); el.setAttribute('aria-pressed', String(!!on)); }
   };
+  const locked = paperLocked(page);
   toggle('editor-autocrop', page.autoCrop !== false);
-  toggle('editor-textcrop', page.textCrop !== false);
+  toggle('editor-textcrop', page.textCrop !== false && !locked);
   toggle('editor-deskew', page.autoDeskew !== false);
   toggle('editor-border', page.trimBorder !== false);
+  const tcChip = root.querySelector('.act-chip[data-act="editor-textcrop"]');
+  if (tcChip) {
+    tcChip.classList.toggle('is-locked', locked);
+    tcChip.setAttribute('aria-disabled', String(locked));
+  }
+  const pChip = root.querySelector('.act-chip[data-act="editor-paper"]');
+  if (pChip) {
+    pChip.classList.toggle('on', locked);
+    const lbl = pChip.querySelector('span');
+    if (lbl) lbl.textContent = `${t('editorPaper')} · ${paperChipLabel(page)}`;
+  }
 
-  const meta = root.querySelector('.editor-meta .meta-text');
+  const metaRow = root.querySelector('.editor-meta');
+  let meta = root.querySelector('.editor-meta .meta-text');
+  if (metaRow && !meta && page.outW) {
+    // The editor is first mounted before the page has finished processing, so
+    // the size line was skipped; add it as soon as dimensions exist.
+    meta = document.createElement('span');
+    meta.className = 'meta-text';
+    metaRow.appendChild(meta);
+  }
   if (meta) {
-    meta.textContent = page.outW
-      ? t('dpiLabel', { w: page.outW, h: page.outH, dpi: Math.round(page.dpi || 0) })
-      : '';
+    meta.textContent = page.outW ? metaLine(page) : '';
     meta.hidden = !page.outW;
   }
 
@@ -674,7 +713,7 @@ async function runReprocessQueue() {
         // pixels), then the full-resolution render replaces it and is stored.
         const snap = {};
         for (const k of ['outW', 'outH', 'dpi', 'skew', 'textTrimmed', 'bilevel', 'cropped',
-          'cropSource', 'thumb', 'processedAt', 'bytes', '_type']) snap[k] = job.page[k];
+          'cropSource', 'thumb', 'processedAt', 'bytes', '_type', 'paperSize']) snap[k] = job.page[k];
         await processStoredPage(job.doc, job.page, { maxSide: 820, store: false, onRaster: paint });
         Object.assign(job.page, snap);
         if (reprocessQueue.has(key)) continue; // a newer tap landed: skip the slow pass
@@ -866,6 +905,40 @@ function openAddPageSheet() {
         const processed = await processPending(doc);
         if (processed) await finishPendingUI(doc);
       });
+    },
+  });
+}
+
+/** Bottom sheet to pick the paper format (auto / original ratio / A4 …). */
+function openPaperSheet() {
+  const doc = state.doc;
+  if (!doc) return;
+  const page = doc.pages[state.pageIndex];
+  if (!page) return;
+  const cur = page.paper ?? 'auto';
+  const check = icon('check', 20);
+  const row = (id, title, sub) => `
+    <button class="option-row ${cur === id ? 'on' : ''}" data-paper="${id}">
+      <span class="option-text"><b>${escapeHtml(title)}</b><small>${escapeHtml(sub)}</small></span>
+      ${cur === id ? check : icon('chevronRight', 20, 'muted')}
+    </button>`;
+  const rows = [
+    row('auto', t('paperAuto'), t('paperAutoSub')),
+    row('none', t('paperNone'), t('paperNoneSub')),
+    ...PAPER_ORDER.map((id) => row(id, paperName(id), t('paperPickedSub', { w: PAPER_SIZES[id].short, h: PAPER_SIZES[id].long }))),
+  ].join('');
+  openSheet({
+    title: t('paperSheetTitle'),
+    html: `<div class="option-list paper-list">${rows}</div>`,
+    mount: (sheetEl, close) => {
+      sheetEl.querySelectorAll('[data-paper]').forEach((b) => b.addEventListener('click', () => {
+        close();
+        if (state.doc !== doc || doc.pages[state.pageIndex] !== page) return;
+        const v = b.dataset.paper;
+        if ((page.paper ?? 'auto') === v) return;
+        page.paper = v;
+        reprocessCurrent();
+      }));
     },
   });
 }
@@ -1401,10 +1474,15 @@ async function onAppClick(e) {
       return;
     }
     if (act === 'editor-textcrop') {
+      if (paperLocked(page)) {
+        toast(t('paperIgnoresTextCrop', { name: paperName(page.paperSize) }));
+        return;
+      }
       page.textCrop = !(page.textCrop !== false);
       reprocessCurrent();
       return;
     }
+    if (act === 'editor-paper') { openPaperSheet(); return; }
     if (act === 'editor-deskew') {
       page.autoDeskew = !(page.autoDeskew !== false);
       reprocessCurrent();
