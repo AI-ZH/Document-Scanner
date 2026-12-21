@@ -9,7 +9,7 @@ import { detectQuad } from '../cv/detect.js';
 import { processPage, fullQuad, isBilevelFilter } from '../cv/pipeline.js';
 import { warpPerspective, quadOutputSize, rotate90, orderCorners, clampQuad } from '../cv/geometry.js';
 import { store } from './store.js';
-import { uid, decodeImage, rasterToCanvas } from './util.js';
+import { uid, decodeImage, decodeImageScaled, rasterToCanvas } from './util.js';
 import { repairQuad } from './crop-decision.js';
 
 export const MAX_SOURCE_SIDE = 3400; // stored original resolution cap
@@ -91,6 +91,18 @@ async function sourceRaster(doc, page) {
  * Rectified page raster (perspective + rotation) at the stored page size.
  * Reused across filter/toggle changes; only corners/rotation invalidate it.
  */
+/** Perspective-correct + rotate `src` (already at the right resolution) for `page`. */
+function warpAndRotate(src, page, quad, maxSide) {
+  const q = quad && quad.length === 4
+    ? clampQuad(orderCorners(quad), src.width, src.height)
+    : fullQuad(src.width, src.height);
+  const size = quadOutputSize(q, maxSide);
+  let raster = warpPerspective(src, q, size.width, size.height);
+  const rot = (((page.rotation || 0) % 4) + 4) % 4;
+  if (rot) raster = rotate90(raster, rot);
+  return { raster, q };
+}
+
 function rectifiedRaster(doc, page, src, quad, maxSide) {
   const key = pageKey(doc.id, page.id);
   const q = quad && quad.length === 4
@@ -104,9 +116,7 @@ function rectifiedRaster(doc, page, src, quad, maxSide) {
   ].join('|');
   const hit = WARP_CACHE.get(key);
   if (hit && hit.key === sig) { touch(WARP_CACHE, key, hit); return hit.raster; }
-  let raster = warpPerspective(src, q, size.width, size.height);
-  const rot = (((page.rotation || 0) % 4) + 4) % 4;
-  if (rot) raster = rotate90(raster, rot);
+  const { raster } = warpAndRotate(src, page, q, maxSide);
   touch(WARP_CACHE, key, { key: sig, raster });
   return raster;
 }
@@ -389,6 +399,49 @@ export async function processStoredPage(doc, page, opts = {}) {
   await store.putBlob(store.blobKey(doc.id, page.id, 'proc'), blob);
   await store.deleteBlobsByPrefix(`${doc.id}:${page.id}:ocr:`);
   return page;
+}
+
+/**
+ * Quick low-resolution first pass for a pending page.
+ *
+ * Decodes the stored original already scaled down (≈1100 px long side) so the
+ * full-resolution pixel buffer (30+ MB) is never allocated just to paint the
+ * first preview. The page record is not touched and nothing is stored: the
+ * caller paints the returned raster, then runs `processStoredPage` for the
+ * real result.
+ */
+export async function processStoredPageQuick(doc, page, { maxSide = 760, onRaster } = {}) {
+  const orig = await store.getBlob(store.blobKey(doc.id, page.id, 'orig'));
+  if (!orig) throw new Error('missing original image');
+  const k = Math.min(1, 1100 / Math.max(page.srcW, page.srcH));
+  const dw = Math.max(8, Math.round(page.srcW * k));
+  const dh = Math.max(8, Math.round(page.srcH * k));
+  const bmp = await decodeImageScaled(orig, dw, dh);
+  const bw = bmp.width || dw, bh = bmp.height || dh;
+  const canvas = drawToCanvas(bmp, bw, bh, 0);
+  if (bmp.close) bmp.close();
+  const src = canvasToRaster(canvas);
+  canvas.width = 0; canvas.height = 0;
+
+  let quad = page.autoCrop !== false && page.corners && page.corners.length === 4 ? page.corners : null;
+  if (quad) {
+    const fixed = repairQuad(quad, page.srcW, page.srcH);
+    quad = fixed
+      ? fixed.quad.map((p) => ({ x: p.x * (bw / page.srcW), y: p.y * (bh / page.srcH) }))
+      : null;
+  }
+  const { raster } = warpAndRotate(src, page, quad, maxSide);
+  src.data = null;
+
+  const res = await processPage(raster, {
+    quad: null, rectified: true, rotation: 0,
+    filter: page.filter || 'auto',
+    trimBorder: page.trimBorder !== false,
+    autoDeskew: page.autoDeskew !== false,
+    textCrop: page.textCrop !== false,
+  });
+  if (onRaster) { try { onRaster(res.raster); } catch (e) { /* display only */ } }
+  res.raster.data = null;
 }
 
 export { processPage, fullQuad };

@@ -11,20 +11,27 @@
  *  1. A quad is never dropped for being *slightly* outside the frame — it is
  *     repaired (clamped / scaled towards its centre) and kept, because a page
  *     that runs past the viewfinder still wants cropping.
- *  2. The live preview box the user framed is the primary crop; still-image
- *     detection only refines it when the two agree.
- *  3. "No crop" is always reported (`suspect: true`), never silent.
+ *  2. A confident still-image detection is the primary crop: it sees the whole
+ *     photo at a much higher resolution than the live preview tracker. The
+ *     live box refines the result when the two agree, takes over when the
+ *     still detector is weak or missing, and never replaces a confident still
+ *     quad it disagrees with.
+ *  3. A quad that covers (almost) the whole frame is not a crop and is dropped.
+ *  4. "No crop" is always reported (`suspect: true`), never silent.
  */
 import { orderCorners, isConvexQuad, quadArea, dist } from '../cv/geometry.js';
 
 const DEFAULTS = {
   slack: 0.06,          // corners may sit this far outside before repair kicks in
   minAreaRatio: 0.03,
+  maxAreaRatio: 0.94,   // a "crop" that keeps (almost) the whole frame is not a crop
   minSideDiagRatio: 0.08,
   minAngleDeg: 14,
   maxAngleDeg: 166,
   agree: 0.045,         // still/live deviation treated as "same crop"
   agreeHighConf: 0.09,  // looser agreement for a very confident still detector
+  trustStill: 0.55,     // still detection at or above this wins over a conflicting live box
+  weak: 0.40,           // below this a chosen quad is flagged for review
 };
 
 function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
@@ -87,6 +94,11 @@ function prepare(candidate, w, h, cfg) {
   if (!candidate || !candidate.quad || candidate.quad.length !== 4) return null;
   const fixed = repairQuad(candidate.quad, w, h, cfg);
   if (!fixed) return null;
+  // A quad that, once clamped into the frame, still covers (almost) everything
+  // is the frame itself: e.g. a low-confidence live box that leaked into the
+  // background, or a region the detector let bleed into a bright wall. Keeping
+  // it would "crop" to the whole photo and report success — reject it instead.
+  if (quadArea(fixed.quad) / (w * h) > cfg.maxAreaRatio) return null;
   return {
     quad: fixed.quad,
     repaired: fixed.repaired,
@@ -128,23 +140,44 @@ export function decideCrop({ still, live, width: w, height: h, opts = {} }) {
       };
     }
     reasons.push('live-still-disagreement');
+    // Disagreement. The still detector runs at 760 px on the full-resolution
+    // photo with both strategies; the live box comes from a 288 px preview
+    // frame and its mapping into photo coordinates is only approximate (FOV
+    // differences between stream and still, smoothed/ lagging quads). So a
+    // confident still result is the better crop even when the live box says
+    // something else — previously live won here, which turned a good still
+    // quad into a full-frame "crop" whenever the live tracker drifted.
+    if (S.confidence >= cfg.trustStill) {
+      return {
+        quad: S.quad, source: 'still', suspect: S.repaired,
+        deviation: dev, repaired: S.repaired, reasons,
+      };
+    }
+    // Weak still (the detector may be stuck on an inner table): only hand over
+    // to the live box when it is clearly more confident, and keep the review
+    // prompt on.
+    if (L.confidence >= S.confidence + 0.12) {
+      return {
+        quad: L.quad, source: 'live', suspect: true,
+        deviation: dev, repaired: L.repaired, reasons,
+      };
+    }
     return {
-      quad: L.quad, source: 'live', suspect: true,
-      deviation: dev, repaired: L.repaired, reasons,
+      quad: S.quad, source: 'still', suspect: true,
+      deviation: dev, repaired: S.repaired, reasons,
     };
   }
   if (L) {
     if (still) reasons.push('still-rejected');
     return {
-      quad: L.quad, source: 'live', suspect: !!still,
+      quad: L.quad, source: 'live', suspect: L.repaired || L.confidence < cfg.weak,
       deviation: Infinity, repaired: L.repaired, reasons,
     };
   }
   if (S) {
     if (live) reasons.push('live-rejected');
     return {
-      quad: S.quad, source: 'still', suspect: !!live,
-      deviation: Infinity, repaired: S.repaired, reasons,
+      quad: S.quad, source: 'still', suspect: S.repaired, deviation: Infinity, repaired: S.repaired, reasons,
     };
   }
   reasons.push('no-usable-quad');

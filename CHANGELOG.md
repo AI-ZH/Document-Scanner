@@ -2,6 +2,50 @@
 
 All notable changes to **Document Scanner** are documented here.
 
+## v2.1.0 — 2026-12-21
+
+Crop-reliability and editor-responsiveness release.
+
+### Fixed
+- **A confident still detection can no longer be replaced by a drifted live
+  box.** In v2.0.0 the live preview quad always won when it disagreed with the
+  still detector. The live box comes from a 288 px video frame (≈approximate
+  mapping into photo pixels, smoothed and lagging), and when it drifted into the
+  bright background around the sheet — paper on a desk in front of a bright
+  monitor — the capture was "cropped" along a frame-sized quad, i.e. saved as
+  the whole photo, flagged suspect at capture and unflagged again by the
+  processor. Now: a still quad at confidence ≥ 0.55 wins; the live box is used
+  to refine when both agree, or to take over when the still detector is weak
+  (yields only to a clearly more confident live box, and stays flagged) or
+  missing.
+- **A quad covering (almost) the whole frame is not a crop.** Candidate quads
+  whose clamped area exceeds 94 % of the frame are rejected in the crop
+  decision (`maxAreaRatio`), so a leaked/background Live quad reads as "no
+  usable quad" → manual-crop prompt instead of a silent full-frame result.
+
+### Changed
+- **The editor opens instantly — no full-screen spinner.** `processPending`
+  no longer shows a blocking "Processing page 1/1…" overlay. The page thumbnail
+  is painted on the first frame (`drawPageThumb`), then a quick first pass
+  (`processStoredPageQuick`: the stored original is decoded *already scaled*
+  to ≈1100 px via `createImageBitmap` resize options, so the 30+ MB
+  full-resolution buffer is never allocated just for the first preview) paints
+  a 760 px render, and the full-resolution pass replaces it and persists. Only
+  the slim `.preview-progress` bar is shown.
+- The `.preview-busy` overlay and its i18n strings were removed.
+- Measured in headless Chromium with 4× CPU throttling (390×844, DPR 2):
+  an 8.7 MP photo now shows the thumbnail at 0 ms after the editor appears, a
+  real processed preview at ~0.7 s, and the stored full-resolution page at
+  ~3.9 s — previously everything was hidden behind the spinner for the whole
+  ~4 s.
+
+### Tests
+- `tests/crop-decision.test.mjs`: +2 cases (whole-frame quad rejected; confident
+  still beats a conflicting live box; weak still yields to a clearly stronger
+  live box, flagged; faint live-only box flagged). 40 Node tests in total.
+- `tests/e2e/run_e2e.py`: asserts the editor has no `.preview-busy` element at
+  all and opens without a full-screen spinner after a camera capture.
+
 ## v2.0.0 — 2026-12-18
 
 Reliability and responsiveness release. The crop path was rebuilt around a single

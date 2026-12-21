@@ -9,8 +9,8 @@ function quad(x0, y0, x1, y1) {
 }
 
 test('crop-decision: a quad slightly past the frame is repaired, not dropped', () => {
-  // 20 px outside on every side: happens whenever the page is framed tight.
-  const q = quad(-20, -20, W + 20, H + 20);
+  // 20 px outside left/right: happens whenever the page is framed tight.
+  const q = quad(-20, 90, W + 20, 810);
   const fixed = repairQuad(q, W, H);
   assert.ok(fixed, 'quad must survive repair');
   assert.equal(fixed.repaired, true);
@@ -21,6 +21,23 @@ test('crop-decision: a quad slightly past the frame is repaired, not dropped', (
   const d = decideCrop({ still: { quad: q, confidence: 0.8 }, live: null, width: W, height: H });
   assert.ok(d.quad, 'decided crop must exist');
   assert.equal(d.source, 'still');
+  assert.equal(d.suspect, true, 'a repaired quad still invites a glance');
+});
+
+test('crop-decision: a quad covering the whole frame is not a crop', () => {
+  // A live/leaked bright region often clamps down to the frame rectangle.
+  const whole = quad(0, 0, W, H);
+  assert.equal(decideCrop({ still: { quad: whole, confidence: 0.9 }, live: null, width: W, height: H }).quad, null);
+  // ...and it must not beat a real still quad either.
+  const paper = quad(200, 120, 1000, 780);
+  const d = decideCrop({
+    still: { quad: paper, confidence: 0.78 },
+    live: { quad: whole, confidence: 0.86 },
+    width: W, height: H,
+  });
+  assert.equal(d.source, 'still');
+  assert.deepEqual(d.quad, paper);
+  assert.equal(d.suspect, false);
 });
 
 test('crop-decision: a quad entirely outside the frame is rejected', () => {
@@ -46,12 +63,28 @@ test('crop-decision: agreeing still and live quads use the still refinement', ()
   assert.ok(d.deviation < 0.045);
 });
 
-test('crop-decision: a conflicting still quad never overrides the framed box', () => {
+test('crop-decision: a confident still quad wins over a conflicting live box', () => {
+  // Real scene: still sees the sheet at 760 px (conf 0.79); the smoothed live
+  // box lags a few percent behind. The still quad is the correct crop.
+  const live = quad(100, 80, 1100, 820);
+  const still = quad(140, 110, 1060, 760);
+  const d = decideCrop({
+    still: { quad: still, confidence: 0.79 },
+    live: { quad: live, confidence: 0.84 },
+    width: W, height: H,
+  });
+  assert.equal(d.source, 'still');
+  assert.deepEqual(d.quad, still);
+  assert.equal(d.suspect, false);
+  assert.ok(d.reasons.includes('live-still-disagreement'));
+});
+
+test('crop-decision: a weak still quad yields to a clearly better live box (flagged)', () => {
   const live = quad(100, 80, 1100, 820);
   const still = quad(400, 300, 800, 600); // detector locked onto an inner table
   const d = decideCrop({
-    still: { quad: still, confidence: 0.6 },
-    live: { quad: live, confidence: 0.5 },
+    still: { quad: still, confidence: 0.42 },
+    live: { quad: live, confidence: 0.7 },
     width: W, height: H,
   });
   assert.equal(d.source, 'live');
@@ -67,9 +100,14 @@ test('crop-decision: a single usable source is used and the missing one flagged'
   assert.equal(onlyLive.suspect, false);
 
   const still = quad(100, 80, 1100, 820);
-  const onlyStill = decideCrop({ still: { quad: still, confidence: 0.5 }, live: null, width: W, height: H });
+  const onlyStill = decideCrop({ still: { quad: still, confidence: 0.6 }, live: null, width: W, height: H });
   assert.equal(onlyStill.source, 'still');
   assert.equal(onlyStill.suspect, false);
+
+  // A faint live-only box (no still result) asks for a quick review.
+  const faintLive = decideCrop({ still: null, live: { quad: live, confidence: 0.3 }, width: W, height: H });
+  assert.equal(faintLive.source, 'live');
+  assert.equal(faintLive.suspect, true);
 });
 
 test('crop-decision: no usable quad is reported as a suspect full page', () => {

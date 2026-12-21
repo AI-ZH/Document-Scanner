@@ -138,9 +138,11 @@ def main():
         def wait_editor_ready(timeout=90000):
             page.wait_for_selector(".view-editor", timeout=timeout)
             page.wait_for_function("""() => {
-                const b = document.querySelector('.preview-busy');
+                const s = window.__ds.state; const d = s.doc;
                 const cv = document.querySelector('.preview-img');
-                return (!b || b.hidden) && cv && cv.width > 0;
+                if (!d || !d.pages.length) return false;
+                if (!d.pages.every(p => p.processedAt && p.outW)) return false;
+                return cv && cv.width > 0;
             }""", timeout=timeout)
 
         def wait_reprocessed(prev_ts):
@@ -157,7 +159,7 @@ def main():
         page.goto(base, wait_until="load")
         page.wait_for_selector(".view-home h1", timeout=15000)
         check(page.inner_text("h1").strip() == "Document Scanner", "home renders in English")
-        check(page.evaluate("() => window.__ds.version") == "2.0.0", "app version is 2.0.0")
+        check(page.evaluate("() => window.__ds.version") == "2.1.0", "app version is 2.1.0")
         page.wait_for_timeout(500)
 
         print("2. Import two photos → editor")
@@ -223,7 +225,7 @@ def main():
         page.click('.filter-chip[data-filter="bw"]')
         # The overlay must not come back for a filter change: the preview keeps
         # the previous bitmap until the new one is ready.
-        check(page.locator(".preview-busy:not([hidden])").count() == 0, "no blocking spinner on a filter switch")
+        check(page.locator(".preview-busy").count() == 0, "no blocking spinner overlay exists on the editor")
         wait_reprocessed(prev)
         a = page.evaluate("() => { const p = window.__ds.state.doc.pages[0]; return {w:p.outW,h:p.outH,dpi:p.dpi,f:p.filter,bilevel:p.bilevel}; }")
         print("  bw:", a)
@@ -437,6 +439,9 @@ def main():
                 check(abs(lc["w"] - lc["h"] * 16 / 9) < 4 and lc["w"] < 1000, "digital-zoom capture crops the centre of the still (half size at 2×)")
             shot(page, "scanner-captured.png")
             page.click(".cam-done-btn")
+            page.wait_for_selector(".view-editor", timeout=30000)
+            check(page.locator(".preview-busy").count() == 0,
+                  "editor opens without a full-screen spinner (pages stream in behind a slim progress bar)")
             wait_editor_ready(120000)
             sp = page.evaluate("""() => { const p = window.__ds.state.doc.pages[0]; return {
                 w:p.outW,h:p.outH,filter:p.filter,det:p.detected,autoCrop:p.autoCrop,textCrop:p.textCrop,

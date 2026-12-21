@@ -100,6 +100,31 @@ export async function decodeImage(blob) {
   }
 }
 
+/**
+ * Decode a blob already scaled down to w×h (≈ w wide). Browsers that support
+ * `createImageBitmap` resize options decode straight to the small size, so a
+ * big camera JPEG never materialises as a full-resolution pixel buffer — that
+ * is what makes the editor's first preview pass cheap.
+ */
+export async function decodeImageScaled(blob, w, h) {
+  if (typeof createImageBitmap === 'function') {
+    try {
+      return await createImageBitmap(blob, {
+        imageOrientation: 'from-image', resizeWidth: w, resizeHeight: h, resizeQuality: 'high',
+      });
+    } catch (e) { /* resize options unsupported: fall through */ }
+  }
+  const src = await decodeImage(blob);
+  const c = document.createElement('canvas');
+  c.width = w; c.height = h;
+  const ctx = c.getContext('2d');
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(src, 0, 0, w, h);
+  if (src.close) src.close();
+  return c;
+}
+
 export function escapeHtml(s) {
   return String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }

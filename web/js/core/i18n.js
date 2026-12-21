@@ -75,7 +75,6 @@ const STRINGS = {
   editorAutoCrop: ['自动裁边', 'Auto crop'],
   editorTextCrop: ['文本裁切', 'Text crop'],
   editorTextCropHint: ['按文字内容裁去四周空白边距', 'Trim blank margins around the text content'],
-  editorProcessingPages: ['正在处理页面 {i}/{n}…', 'Processing page {i}/{n}…'],
   importing: ['正在导入第 {i}/{n} 张…', 'Importing image {i} of {n}…'],
   editorAddPage: ['添加', 'Add'],
   editorAddScan: ['继续扫描', 'Scan more pages'],

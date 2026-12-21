@@ -10,7 +10,7 @@ import {
 } from './core/util.js';
 import { FILTERS, fullQuad } from './cv/pipeline.js';
 import {
-  createPageFromPhoto, detectPageCorners, processStoredPage, drawToCanvas,
+  createPageFromPhoto, detectPageCorners, processStoredPage, processStoredPageQuick, drawToCanvas,
 } from './core/processor.js';
 import { decideCrop } from './core/crop-decision.js';
 import { icon, FILTER_ICONS } from './ui/icons.js';
@@ -22,7 +22,7 @@ import { exportPdf, exportImages } from './export/exporter.js';
 
 /* ------------------------------------------------------------------ state */
 
-const APP_VERSION = '2.0.0';
+const APP_VERSION = '2.1.0';
 const LS_SETTINGS = 'ds.settings';
 const STAGE_TEXT = {
   warp: 'stageWarp', trim: 'stageTrim', enhance: 'stageEnhance',
@@ -478,7 +478,6 @@ function editorHtml(doc, idx) {
         <div class="preview-wrap">
           <canvas class="preview-img" role="img"></canvas>
           <div class="preview-progress" role="progressbar" aria-hidden="true"><i></i></div>
-          <div class="preview-busy" hidden><span class="spinner"></span><span class="preview-busy-text">${escapeHtml(t('loading'))}</span></div>
         </div>
         <div class="filter-strip" role="tablist">${filters}</div>
         <p class="filter-desc">${escapeHtml(filterDesc(page.filter))}</p>
@@ -501,17 +500,6 @@ function editorHtml(doc, idx) {
     </section>`;
 }
 
-function setEditorBusy(show, text) {
-  const el = document.querySelector('#app .preview-busy');
-  if (!el) return;
-  el.hidden = !show;
-  if (text) { const tEl = el.querySelector('.preview-busy-text'); if (tEl) tEl.textContent = text; }
-}
-function setEditorBusyText(text) {
-  const el = document.querySelector('#app .preview-busy-text');
-  if (el) el.textContent = text;
-}
-
 /** Draw a freshly processed raster straight into the preview canvas. */
 function drawRasterToPreview(raster) {
   const cv = document.querySelector('#app .preview-img');
@@ -525,7 +513,29 @@ function drawRasterToPreview(raster) {
   ctx.imageSmoothingEnabled = true;
   ctx.imageSmoothingQuality = 'high';
   ctx.drawImage(full, 0, 0, w, h);
+  cv.dataset.ready = '1';
   full.width = 0; full.height = 0;
+}
+
+/**
+ * Paint the page's thumbnail while no processed bitmap exists yet.
+ * The editor opens on the first frame instead of an empty frame with a spinner.
+ */
+function drawPageThumb(cv, page) {
+  if (!cv || !page || !page.thumb) return;
+  const img = new Image();
+  img.onload = () => {
+    const cur = document.querySelector('#app .preview-img');
+    if (!cur || cur !== cv || cur.dataset.ready === '1') return;
+    if (state.doc?.pages[state.pageIndex] !== page) return;
+    cur.width = img.naturalWidth || 148;
+    cur.height = img.naturalHeight || 148;
+    const ctx = cur.getContext('2d');
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(img, 0, 0);
+  };
+  img.src = page.thumb;
 }
 
 /**
@@ -539,7 +549,7 @@ async function setPreview(doc, page) {
   if (!cv) return;
   let blob = null;
   try { blob = await store.getBlob(store.blobKey(doc.id, page.id, 'proc')); } catch { blob = null; }
-  if (!blob) return;
+  if (!blob) { drawPageThumb(cv, page); return; }
   let bmp = null;
   try { bmp = await decodeImage(blob); } catch { return; }
   const cur = document.querySelector('#app .preview-img');
@@ -555,6 +565,7 @@ async function setPreview(doc, page) {
   ctx.imageSmoothingEnabled = true;
   ctx.imageSmoothingQuality = 'high';
   ctx.drawImage(bmp, 0, 0, w, h);
+  cur.dataset.ready = '1';
   if (bmp.close) bmp.close();
 }
 
@@ -689,25 +700,64 @@ function reprocessCurrent() {
   scheduleReprocess(doc, page);
 }
 
+/**
+ * Render any page that has not been processed yet.
+ *
+ * Never blocks the editor behind an overlay: the page thumbnail is already on
+ * screen, then a small preview pass (<= 760 px) paints the real result within
+ * a few hundred milliseconds, and the full-resolution pass replaces it and is
+ * persisted. Only the slim progress bar at the top of the preview is shown.
+ */
 async function processPending(doc) {
   const pending = doc.pages.filter((p) => !p.processedAt || !p.outW);
   if (!pending.length) return false;
-  setEditorBusy(true, t('editorProcessingPages', { i: 1, n: pending.length }));
+  setReprocessing(true);
   await nextFrame();
-  for (let k = 0; k < pending.length; k++) {
-    if (state.doc !== doc || state.view !== 'editor') return true;
-    setEditorBusyText(t('editorProcessingPages', { i: k + 1, n: pending.length }));
-    await nextFrame();
-    try {
-      await processStoredPage(doc, pending[k]);
-    } catch (e) {
-      console.warn('[process]', e);
-      toast(t('errProcessing', { msg: (e && e.message) || String(e) }));
+  try {
+    for (let k = 0; k < pending.length; k++) {
+      if (state.doc !== doc || state.view !== 'editor') break;
+      const page = pending[k];
+      const paint = (raster) => {
+        if (state.view === 'editor' && state.doc === doc && doc.pages[state.pageIndex] === page) {
+          drawRasterToPreview(raster);
+        }
+      };
+      try {
+        // Pass 1 — decode already downscaled and render a 760 px preview, so
+        // something real is on screen almost at once without ever allocating
+        // the full-resolution pixel buffer on the main thread.
+        await processStoredPageQuick(doc, page, { maxSide: 760, onRaster: paint });
+        await nextFrame();
+        if (state.doc !== doc || state.view !== 'editor') break;
+        // Pass 2 — full-resolution render, persisted.
+        await processStoredPage(doc, page, { onRaster: paint });
+      } catch (e) {
+        console.warn('[process]', e);
+        toast(t('errProcessing', { msg: (e && e.message) || String(e) }));
+      }
+      syncDocCover(doc);
+      try { await store.putDoc(doc); } catch (e) { console.warn('[save]', e); }
+      if (state.view === 'editor' && state.doc === doc) syncEditorControls(doc.pages[state.pageIndex]);
     }
-    syncDocCover(doc);
-    try { await store.putDoc(doc); } catch (e) { console.warn('[save]', e); }
+  } finally {
+    setReprocessing(false);
   }
   return true;
+}
+
+/**
+ * After pages finished processing, make sure the visible page shows its
+ * result: controls (size line, crop prompt) are synced, and the preview is
+ * redrawn from the stored bitmap only if the streaming paint did not already
+ * target the page the user is looking at.
+ */
+async function finishPendingUI(doc) {
+  if (state.view !== 'editor' || state.doc !== doc) return;
+  const page = doc.pages[state.pageIndex];
+  if (!page) return;
+  syncEditorControls(page);
+  const cv = document.querySelector('#app .preview-img');
+  if (!cv || cv.dataset.ready !== '1' || !page.processedAt) await setPreview(doc, page);
 }
 
 async function renderEditorRoute(docId, seq = state.routeSeq) {
@@ -725,7 +775,7 @@ async function renderEditorRoute(docId, seq = state.routeSeq) {
   refreshEditor();
   const processed = await processPending(doc);
   if (seq !== state.routeSeq) return;
-  if (processed) { setEditorBusy(false); syncEditorControls(doc.pages[state.pageIndex]); await setPreview(doc, doc.pages[state.pageIndex]); }
+  if (processed) await finishPendingUI(doc);
 }
 
 /**
@@ -804,7 +854,7 @@ function openAddPageSheet() {
         state.pageIndex = Math.min(before, doc.pages.length - 1);
         refreshEditor();
         const processed = await processPending(doc);
-        if (processed && state.doc === doc && state.view === 'editor') { setEditorBusy(false); refreshEditor(); }
+        if (processed) await finishPendingUI(doc);
       });
     },
   });

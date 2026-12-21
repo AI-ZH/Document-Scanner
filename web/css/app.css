@@ -505,15 +505,6 @@ h1, h2, h3, h4, p { margin: 0; }
   border-radius: 4px; background: #fff;
   box-shadow: 0 6px 22px rgba(15, 23, 42, 0.2);
 }
-.preview-busy {
-  position: absolute; inset: 0; z-index: 3;
-  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px;
-  background: color-mix(in srgb, var(--bg) 78%, transparent);
-  -webkit-backdrop-filter: blur(4px); backdrop-filter: blur(4px);
-  font-size: 13px; font-weight: 600; color: var(--text-2); text-align: center; padding: 0 20px;
-}
-.preview-busy .spinner { color: var(--brand); }
-
 /* Slim indeterminate bar: a filter/toggle tap shows motion without covering
    the page, which is what made switching feel sluggish. */
 .preview-progress {
