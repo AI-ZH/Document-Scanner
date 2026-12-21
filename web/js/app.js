@@ -11,6 +11,7 @@ import {
 import { FILTERS, fullQuad } from './cv/pipeline.js';
 import {
   createPageFromPhoto, detectPageCorners, processStoredPage, processStoredPageQuick, drawToCanvas,
+  previewThumb,
 } from './core/processor.js';
 import { decideCrop } from './core/crop-decision.js';
 import { icon, FILTER_ICONS } from './ui/icons.js';
@@ -22,7 +23,7 @@ import { exportPdf, exportImages } from './export/exporter.js';
 
 /* ------------------------------------------------------------------ state */
 
-const APP_VERSION = '2.1.0';
+const APP_VERSION = '2.2.0';
 const LS_SETTINGS = 'ds.settings';
 const STAGE_TEXT = {
   warp: 'stageWarp', trim: 'stageTrim', enhance: 'stageEnhance',
@@ -206,8 +207,17 @@ async function addPhotoToDoc(doc, blob, hint = null) {
   }
   const origBlob = page._sourceBlob;
   delete page._sourceBlob;
+  const preview = page._previewRaster || null;
+  delete page._previewRaster;
+  // Cropped + enhanced thumbnail from the tiny preview raster (a few ms), so
+  // the filmstrip and the editor's first frame show the page as it will be,
+  // not the raw desk photo. Falls back to the plain original thumbnail.
+  let thumb = '';
+  if (preview) {
+    try { thumb = await previewThumb(preview, page.corners, page, page.srcW, page.srcH); } catch (e) { thumb = ''; }
+  }
   await store.putBlob(store.blobKey(doc.id, page.id, 'orig'), origBlob);
-  page.thumb = await makeThumbFromBlob(origBlob);
+  page.thumb = thumb || await makeThumbFromBlob(origBlob);
   doc.pages.push(page);
   if (doc.pages.length === 1) doc.cover = page.thumb;
   await store.putDoc(doc);

@@ -22,28 +22,39 @@
  *    capture hint are mapped through the same zoom / lens transform, so the
  *    crop is exactly what the user framed.
  *
- * Battery / heat notes
- *  - Edge detection runs on a 288 px frame ~3 times per second (~4.5 Hz with
- *    auto-capture on) and is skipped completely while a capture is processed.
+ * Smoothness / battery notes
+ *  - Edge detection runs on a 288 px frame: ~6×/s while the quad is moving,
+ *    easing back to ~3×/s once the box is steady (~4×/s while searching for a
+ *    page, ~5.5 Hz with auto-capture on). It is skipped completely while a
+ *    capture is processed.
+ *  - The drawn quad does not jump from one detection to the next: a
+ *    requestAnimationFrame loop eases the on-screen box toward the latest
+ *    measured quad (τ ≈ 70 ms) and stops on its own once it has settled, so
+ *    the yellow box glides with the paper at display refresh rate without
+ *    burning CPU (or battery) when nothing moves.
  *  - Switching "Auto crop" off stops the detection timer entirely — zero CPU
  *    for CV work, which is what makes long scanning sessions cool.
- *  - The overlay only repaints when the smoothed quad actually moved and is a
- *    simple stroke (no shadow blur, no full-screen dimming fill).
+ *  - The overlay is a plain stroke (no shadow blur, no full-screen dimming
+ *    fill) and only repaints on frames where the animated quad actually moved.
  */
 import { detectQuad } from '../cv/detect.js';
 import { icon, FILTER_ICONS } from './icons.js';
 import { t } from '../core/i18n.js';
-import { escapeHtml } from '../core/util.js';
+import { escapeHtml, imageDimensions } from '../core/util.js';
 import { buildZoomStops, sliderRange, DIGITAL_STOPS, MAX_ZOOM } from '../core/zoom.js';
 import { rankLensCandidates } from '../core/camera-devices.js';
 
 const FRAME_SIDE = 288;            // long side of the frame used for detection
-const DETECT_MS = 320;             // ~3 Hz while tracking (keeps the phone cool)
-const DETECT_MS_AUTO = 210;        // ~4.7 Hz with auto-capture on
+const DETECT_MS = 330;             // steady quad: ~3 Hz (keeps the phone cool)
+const DETECT_MS_TRACK = 165;       // quad moving: ~6 Hz — snappy tracking
+const DETECT_MS_SEARCH = 260;      // nothing found yet
+const DETECT_MS_AUTO = 180;        // ~5.5 Hz with auto-capture on
+const STEADY_DEV = 0.02;           // quad change (rel. to frame diagonal) below which it counts as steady
 const STABLE_FRAMES_NEEDED = 5;
 const STABLE_MAX_DEVIATION = 0.03; // relative to frame diagonal
 const SMOOTH_ALPHA = 0.55;
 const SNAP_DEVIATION = 0.12;
+const OVERLAY_TAU = 70;            // ms — time constant of the animated overlay follow
 
 const CAM_FILTERS = ['original', 'auto', 'bw'];
 const CAM_FILTER_KEYS = { original: 'camFilterOriginal', auto: 'camFilterAuto', bw: 'camFilterBw' };
@@ -64,7 +75,11 @@ export class CameraScanner {
     this.running = false;        // stream live and detection loop active
     this.wantRunning = false;    // user is on the scan screen
     this.busy = false;           // processing a captured frame
-    this.quad = null;            // smoothed quad in video-frame pixels
+    this.quad = null;            // smoothed target quad in video-frame pixels
+    this.quadView = null;        // animated (on-screen) quad eased toward `quad`
+    this.lastDev = 1;            // relative movement of the last accepted detection
+    this._animRaf = 0;           // rAF id of the overlay ease loop
+    this._animLast = 0;
     this.misses = 0;
     this.stableFrames = 0;
     this.history = [];
@@ -819,6 +834,8 @@ export class CameraScanner {
 
   _resetTracking() {
     this.quad = null;
+    this.quadView = null;
+    this.lastDev = 1;
     this.quadConfidence = 0;
     this.quadAt = 0;
     this.misses = 0;
@@ -848,7 +865,13 @@ export class CameraScanner {
     clearTimeout(this.timer);
     this.timer = 0;
     if (!this.running || !this.wantRunning || !this.autoCrop || this.destroyed) return;
-    const ms = this.autoCapture ? DETECT_MS_AUTO : DETECT_MS;
+    // Track fast while the box is still chasing the paper, relax once steady
+    // (and stay relaxed while nothing has been found yet — a desk with no page
+    // in view should not run the CV pipeline 6 times a second).
+    let ms;
+    if (this.autoCapture) ms = DETECT_MS_AUTO;
+    else if (this.quad && this.misses === 0) ms = this.lastDev >= STEADY_DEV ? DETECT_MS_TRACK : DETECT_MS;
+    else ms = this.quad ? DETECT_MS : DETECT_MS_SEARCH;
     this.timer = setTimeout(() => { this.timer = 0; this._tick(); }, ms);
   }
 
@@ -893,19 +916,21 @@ export class CameraScanner {
       const kx = cropW / fw, ky = cropH / fh;
       const q = det.quad.map((p) => ({ x: cropX + p.x * kx, y: cropY + p.y * ky }));
       const diag = Math.hypot(vw, vh);
+      let dev = 1;
       if (this.quad) {
-        let dev = 0;
+        dev = 0;
         for (let i = 0; i < 4; i++) dev = Math.max(dev, Math.hypot(q[i].x - this.quad[i].x, q[i].y - this.quad[i].y) / diag);
         const a = dev > SNAP_DEVIATION ? 1 : SMOOTH_ALPHA;
         this.quad = q.map((p, i) => ({ x: this.quad[i].x * (1 - a) + p.x * a, y: this.quad[i].y * (1 - a) + p.y * a }));
       } else {
         this.quad = q;
       }
+      this.lastDev = dev;
       this.misses = 0;
       this.quadConfidence = det.confidence;
       this.quadAt = now;
       this._trackStability();
-      this._drawOverlay();
+      this._kickOverlayAnim();
       const stable = this.stableFrames >= STABLE_FRAMES_NEEDED;
       if (this.autoCapture && stable && !this.busy && now >= this.cooldownUntil) {
         this._setStatus(t('camHoldStill'), 'stable');
@@ -917,6 +942,7 @@ export class CameraScanner {
       }
     } else {
       this.misses++;
+      this.lastDev = 1;
       this.stableFrames = 0;
       this.history = [];
       if (this.misses > 3 && this.quad) { this.quad = null; this._clearOverlay(); }
@@ -959,22 +985,71 @@ export class CameraScanner {
   }
 
   _clearOverlay() {
+    if (this._animRaf) { cancelAnimationFrame(this._animRaf); this._animRaf = 0; }
+    this.quadView = null;
     if (this.lastDrawKey === 'clear') return;
     this.ctx.clearRect(0, 0, this.el.overlay.width, this.el.overlay.height);
     this.lastDrawKey = 'clear';
   }
 
+  /**
+   * Start easing the drawn quad toward the freshly measured `quad`. The loop
+   * runs at display refresh rate, draws each frame the box actually moved, and
+   * returns the CPU as soon as the view has caught up with the target (so a
+   * steady scene costs nothing between detections).
+   */
+  _kickOverlayAnim() {
+    if (!this.quad) return;
+    if (!this.quadView || this.quadView.length !== 4) this.quadView = this.quad.map((p) => ({ x: p.x, y: p.y }));
+    if (this._animRaf || this.destroyed) return;
+    if (!this.running || (typeof document !== 'undefined' && document.hidden)) {
+      this.quadView = this.quad.map((p) => ({ x: p.x, y: p.y }));
+      this._drawOverlay();
+      return;
+    }
+    this._animLast = 0;
+    const step = (ts) => {
+      this._animRaf = 0;
+      if (this.destroyed || !this.running || !this.quad) return;
+      if (!this.quadView || this.quadView.length !== 4) this.quadView = this.quad.map((p) => ({ x: p.x, y: p.y }));
+      const dt = this._animLast ? Math.min(50, Math.max(4, ts - this._animLast)) : 16;
+      this._animLast = ts;
+      const k = 1 - Math.exp(-dt / OVERLAY_TAU);
+      const video = this.el.video;
+      const diag = Math.hypot(video.videoWidth || 1280, video.videoHeight || 720);
+      let maxD = 0;
+      for (let i = 0; i < 4; i++) {
+        const v = this.quadView[i], t = this.quad[i];
+        v.x += (t.x - v.x) * k;
+        v.y += (t.y - v.y) * k;
+        maxD = Math.max(maxD, Math.hypot(t.x - v.x, t.y - v.y));
+      }
+      if (maxD < diag * 0.0005) {
+        // close enough: snap so the deduped paint can settle on the exact target
+        for (let i = 0; i < 4; i++) { this.quadView[i].x = this.quad[i].x; this.quadView[i].y = this.quad[i].y; }
+        this._drawOverlay();
+        return;
+      }
+      this._drawOverlay();
+      this._animRaf = requestAnimationFrame(step);
+    };
+    this._animRaf = requestAnimationFrame(step);
+  }
+
   _drawOverlay() {
-    if (!this.quad) { this._clearOverlay(); return; }
+    const quad = this.quadView || this.quad;
+    if (!quad) { this._clearOverlay(); return; }
     const c = this.el.overlay;
     const ctx = this.ctx;
     const r = this._videoRect();
-    const pts = this.quad.map((p) => ({ x: r.dx + (p.x / r.vw) * r.dw, y: r.dy + (p.y / r.vh) * r.dh }));
+    const pts = quad.map((p) => ({ x: r.dx + (p.x / r.vw) * r.dw, y: r.dy + (p.y / r.vh) * r.dh }));
     const stable = this.stableFrames >= STABLE_FRAMES_NEEDED - 1;
     const uncertain = this.misses > 0;
     const color = uncertain ? '#FF9F0A' : (stable ? COLOR_STABLE : COLOR_TRACK);
+    // 0.25 px quantisation: sub-pixel ease steps still paint, but an idle loop
+    // that converged on the same spot does not.
     let key = (uncertain ? 'u' : stable ? 's' : 't');
-    for (const p of pts) key += `${Math.round(p.x)},${Math.round(p.y)};`;
+    for (const p of pts) key += `${Math.round(p.x * 4)},${Math.round(p.y * 4)};`;
     if (key === this.lastDrawKey) return;
     this.lastDrawKey = key;
     const dpr = Math.min(2, window.devicePixelRatio || 1);
@@ -983,23 +1058,27 @@ export class CameraScanner {
     ctx.lineJoin = 'round';
     ctx.lineCap = 'round';
 
-    // quad outline — plain stroke, cheap to paint
-    ctx.lineWidth = 4 * dpr;
-    ctx.strokeStyle = color;
+    // Soft dark under-stroke keeps the yellow line readable on bright white
+    // paper; the coloured stroke on top is a plain line, cheap to paint.
     ctx.beginPath();
     ctx.moveTo(pts[0].x, pts[0].y);
     for (let i = 1; i < 4; i++) ctx.lineTo(pts[i].x, pts[i].y);
     ctx.closePath();
+    ctx.lineWidth = 7 * dpr;
+    ctx.strokeStyle = 'rgba(0, 0, 0, 0.22)';
+    ctx.stroke();
+    ctx.lineWidth = 3.2 * dpr;
+    ctx.strokeStyle = color;
     ctx.stroke();
 
     // corner handles
-    const rr = 6 * dpr;
+    const rr = 5.5 * dpr;
     for (const p of pts) {
       ctx.beginPath();
       ctx.arc(p.x, p.y, rr, 0, Math.PI * 2);
       ctx.fillStyle = '#ffffff';
       ctx.fill();
-      ctx.lineWidth = 3 * dpr;
+      ctx.lineWidth = 2.8 * dpr;
       ctx.strokeStyle = color;
       ctx.stroke();
     }
@@ -1065,16 +1144,22 @@ export class CameraScanner {
           if (photo && photo.size > 0) stillBlob = photo;
         } catch { /* fall back to the video frame */ }
       }
-      let bmp = null, baseW = vw, baseH = vh;
-      if (stillBlob && typeof window.createImageBitmap === 'function') {
-        try {
-          const b = await window.createImageBitmap(stillBlob, { imageOrientation: 'from-image' });
-          if (b && b.width > 0 && b.height > 0) { bmp = b; baseW = b.width; baseH = b.height; }
-        } catch {
+      // Size of the still (EXIF orientation applied) straight from its header —
+      // no pixel decode here. Decoding a 12 MP still just to learn baseW×baseH
+      // cost 0.3–0.6 s before the processor's own decode even started; the
+      // photo is now decoded exactly once, in the processor.
+      let baseW = vw, baseH = vh;
+      if (stillBlob) {
+        const dim = await imageDimensions(stillBlob);
+        if (dim && dim.width > 0 && dim.height > 0) {
+          baseW = dim.width; baseH = dim.height;
+        } else if (typeof window.createImageBitmap === 'function') {
+          // Unknown container: fall back to a real decode for the dimensions.
           try {
-            const b = await window.createImageBitmap(stillBlob);
-            if (b && b.width > 0 && b.height > 0) { bmp = b; baseW = b.width; baseH = b.height; }
-          } catch { bmp = null; }
+            const b = await window.createImageBitmap(stillBlob, { imageOrientation: 'from-image' });
+            if (b && b.width > 0 && b.height > 0) { baseW = b.width; baseH = b.height; }
+            if (b && b.close) b.close();
+          } catch { /* keep preview dimensions */ }
         }
       }
 
@@ -1088,10 +1173,9 @@ export class CameraScanner {
 
       if (!digital) {
         let blob = stillBlob;
-        if (!blob || !bmp) {
-          // No ImageCapture (or undecodable still): grab the current video frame.
-          if (bmp && bmp.close) bmp.close();
-          bmp = null; baseW = vw; baseH = vh;
+        if (!blob) {
+          // No ImageCapture (or it failed): grab the current video frame.
+          baseW = vw; baseH = vh;
           const c = document.createElement('canvas');
           c.width = vw; c.height = vh;
           c.getContext('2d').drawImage(video, 0, 0, vw, vh);
@@ -1100,11 +1184,10 @@ export class CameraScanner {
         }
         let hint = null;
         if (quadVid) {
-          const quad = bmp ? quadVid.map(mapBase) : quadVid.map((p) => ({ x: p.x, y: p.y }));
-          hint = { quad, videoW: baseW, videoH: baseH, ...hintMeta };
+          // mapBase is the identity when baseW/H are the preview's own size.
+          hint = { quad: quadVid.map(mapBase), videoW: baseW, videoH: baseH, ...hintMeta };
         }
         this.lastCapture = { w: baseW, h: baseH, zoom: this.zoom, zoomMode: this.zoomMode, mode: this.activeCam === 'wide' ? 'wide' : (this.zoomMode === 'hw' ? 'hw' : 'video'), liveQuad: !!quadVid };
-        if (bmp && bmp.close) bmp.close();
         if (navigator.vibrate) { try { navigator.vibrate(15); } catch { /* ignore */ } }
         await this.handlers.onCapture(blob, hint);
       } else {
@@ -1121,12 +1204,19 @@ export class CameraScanner {
         const sh = vCh * kBase;
         const cw = Math.max(16, Math.round(sw));
         const ch = Math.max(16, Math.round(sh));
+        // Digital zoom crops from the full-resolution still, so decode it here
+        // (only on this path — the normal path never decodes in the camera).
+        let bmpSrc = null;
+        if (stillBlob) {
+          try { bmpSrc = await window.createImageBitmap(stillBlob, { imageOrientation: 'from-image' }); } catch { bmpSrc = null; }
+        }
         const out = document.createElement('canvas');
         out.width = cw; out.height = ch;
         const octx = out.getContext('2d');
         octx.imageSmoothingEnabled = true;
         octx.imageSmoothingQuality = 'high';
-        octx.drawImage(bmp || video, sx, sy, sw, sh, 0, 0, cw, ch);
+        octx.drawImage(bmpSrc || video, sx, sy, sw, sh, 0, 0, cw, ch);
+        if (bmpSrc && bmpSrc.close) bmpSrc.close();
         const blob = await new Promise((r) => out.toBlob(r, 'image/jpeg', 0.95));
         out.width = 0; out.height = 0;
         let hint = null;
@@ -1138,7 +1228,6 @@ export class CameraScanner {
           });
           hint = { quad, videoW: cw, videoH: ch, ...hintMeta };
         }
-        if (bmp && bmp.close) bmp.close();
         this.lastCapture = { w: cw, h: ch, zoom: this.zoom, zoomMode: this.zoomMode, mode: 'digital', liveQuad: !!quadVid };
         if (navigator.vibrate) { try { navigator.vibrate(15); } catch { /* ignore */ } }
         await this.handlers.onCapture(blob, hint);

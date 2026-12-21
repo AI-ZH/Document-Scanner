@@ -2,6 +2,55 @@
 
 All notable changes to **Document Scanner** are documented here.
 
+## v2.2.0 — 2026-12-21
+
+"Smooth like a native document camera" release: live overlay tracking, capture latency.
+
+### Changed — live overlay
+- **The yellow box now glides with the paper instead of jumping.** Detections
+  still arrive a few times per second, but the drawn quad is eased toward the
+  latest measured quad by a `requestAnimationFrame` loop (τ ≈ 70 ms, 0.25 px
+  paint quantisation). In a 3.2 s recording of a moving page the overlay
+  repainted on 105 of 167 animation frames (~33 fps of visible motion) while
+  only 10 detections ran; the loop stops itself as soon as the box has caught
+  up (0 rAF work on a steady scene) and is cancelled when tracking is cleared.
+- **Adaptive detection cadence.** ~6×/s (`DETECT_MS_TRACK = 165 ms`) while the
+  quad is still moving, ~3×/s (`330 ms`) once the movement between detections
+  is under 2 % of the frame diagonal, ~4×/s (`260 ms`) while searching, and
+  ~5.5 Hz with auto-capture on. CV never runs at the fast cadence on an empty
+  desk.
+- **Clearer, lighter box.** Thinner coloured stroke (3.2 dp) with a soft dark
+  under-stroke so the yellow line stays readable on white paper; smaller
+  corner handles. Still a plain canvas stroke — no shadow blur, no full-screen
+  fill.
+
+### Changed — capture latency
+- **No throwaway full decode on the shutter.** `camera.capture()` used to
+  `createImageBitmap` the still only to learn its width/height for mapping the
+  live quad. The dimensions (EXIF orientation applied) are now parsed straight
+  from the JPEG / PNG / WebP header (`imageDimensions` in `core/util.js`):
+  ~5 ms at 4× CPU throttle. The photo is decoded exactly once, in the processor.
+  (Digital-zoom captures still decode — they crop from full-resolution pixels.)
+- **12 MP stills are no longer re-encoded.** `normalizeSourceBlob` keeps an
+  ordinary JPEG that is already within the storage cap byte-for-byte
+  (`MAX_SOURCE_SIDE` 3400 → 4096, i.e. a 4000×3000 camera still fits) and
+  draws only the 760 px detection preview from the decoded bitmap. The source
+  cache keeps 2 rasters instead of 3 to offset the larger buffer.
+  Measured with 4× CPU throttling: `createPageFromPhoto` on a 4000×3000 JPEG
+  went from ~1.6–2.0 s to ~0.95 s.
+- **The first thumbnail is already the cropped, enhanced page.**
+  `previewThumb()` warps + enhances the page at ≤148 px from the preview raster
+  that detection already produced (~50–100 ms at 4× throttle). The camera's
+  filmstrip, the scanner's page counter and the editor's first frame now show
+  the final crop immediately instead of the raw, uncropped desk photo.
+
+### Tests
+- `tests/util.test.mjs`: header dimension parsing — JPEG SOF, EXIF orientation
+  5–8 (both byte orders), PNG IHDR, garbage/truncated input.
+- E2E: the overlay ease settles on the tracked quad and stops its rAF loop;
+  a captured page shows a cropped thumbnail in the filmstrip straight away.
+- 44 Node tests, E2E all checks passed.
+
 ## v2.1.0 — 2026-12-21
 
 Crop-reliability and editor-responsiveness release.

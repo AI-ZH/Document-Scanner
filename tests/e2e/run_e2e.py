@@ -159,7 +159,7 @@ def main():
         page.goto(base, wait_until="load")
         page.wait_for_selector(".view-home h1", timeout=15000)
         check(page.inner_text("h1").strip() == "Document Scanner", "home renders in English")
-        check(page.evaluate("() => window.__ds.version") == "2.1.0", "app version is 2.1.0")
+        check(page.evaluate("() => window.__ds.version") == "2.2.0", "app version is 2.2.0")
         page.wait_for_timeout(500)
 
         print("2. Import two photos → editor")
@@ -365,6 +365,17 @@ def main():
             live = page.evaluate("() => { const s = window.__ds.state.camera; return {quad: !!s.quad, autoCrop: s.autoCrop, conf: !!s.quad}; }")
             check(live["quad"] is True, "live quad tracked on the fake document stream (status: %s)" % status)
             check(status != "Looking for document edges…", "status shows the document is tracked")
+            # The on-screen quad is eased toward the measured one by a rAF loop
+            # that stops itself once it has caught up (no idle CPU / battery drain).
+            page.wait_for_timeout(1200)
+            anim = page.evaluate("""() => { const s = window.__ds.state.camera;
+                const d = Math.hypot(s.el.video.videoWidth || 1280, s.el.video.videoHeight || 720);
+                let md = 0;
+                if (s.quad && s.quadView) for (let i = 0; i < 4; i++) md = Math.max(md, Math.hypot(s.quad[i].x - s.quadView[i].x, s.quad[i].y - s.quadView[i].y));
+                return { raf: s._animRaf, dev: md / d, view: !!s.quadView }; }""")
+            print("  overlay ease:", anim)
+            check(anim["view"] and anim["raf"] == 0 and anim["dev"] < 0.01,
+                  "overlay ease settles on the tracked quad and stops its rAF loop")
             zui = page.evaluate("""() => { const s = window.__ds.state.camera; return {
                 mode: s.zoomMode, stops: s.zoomStops, hidden: document.querySelector('.cam-zoom').hidden,
                 buttons: document.querySelectorAll('.cam-zoom-btn').length, zoom: s.zoom }; }""")
@@ -433,6 +444,12 @@ def main():
             page.wait_for_function("() => window.__ds.state.scanDoc && window.__ds.state.scanDoc.pages.length >= 1", timeout=20000)
             page.wait_for_timeout(600)
             check(page.inner_text(".cam-done-btn").startswith("Done (1)"), "shutter adds a page (Done (1))")
+            th = page.evaluate("""() => { const p = window.__ds.state.scanDoc.pages[0];
+                const img = document.querySelector('.cam-thumb-btn img');
+                return { thumb: p.thumb ? p.thumb.slice(0, 22) : '', shown: !!(img && img.getAttribute('src') === p.thumb) }; }""")
+            print("  capture thumbnail:", th)
+            check(th["thumb"].startswith("data:image/jpeg") and th["shown"],
+                  "captured page shows a cropped thumbnail straight away")
             lc = page.evaluate("() => window.__ds.state.camera.lastCapture")
             print("  last capture:", lc)
             if lc and lc.get("mode") == "digital":

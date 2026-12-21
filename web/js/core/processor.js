@@ -12,7 +12,7 @@ import { store } from './store.js';
 import { uid, decodeImage, decodeImageScaled, rasterToCanvas } from './util.js';
 import { repairQuad } from './crop-decision.js';
 
-export const MAX_SOURCE_SIDE = 3400; // stored original resolution cap
+export const MAX_SOURCE_SIDE = 4096; // stored original resolution cap (fits a 12 MP 4000×3000 still untouched)
 /** Long side used for the on-screen / stored page bitmap. */
 export const PROC_MAX_SIDE = 2600;
 
@@ -20,7 +20,7 @@ export const PROC_MAX_SIDE = 2600;
 
 const SRC_CACHE = new Map();   // pageKey -> {key, raster}
 const WARP_CACHE = new Map();  // pageKey -> {key, raster}
-const CACHE_LIMIT = 3;
+const CACHE_LIMIT = 2; // a 12 MP source raster is ~48 MB; two of them ≈ the old three at 3400 px
 
 function pageKey(docId, pageId) { return `${docId}:${pageId}`; }
 
@@ -128,8 +128,10 @@ function cloneRaster(raster) {
 /* ---------------------------------------------------------------- detection */
 
 /**
- * Detect the page quad on a small preview drawn from an existing canvas.
- * Returns coordinates in `canvas` pixel space, or null.
+ * Run edge detection on a small preview drawn from `canvas`.
+ * Returns the quad in `canvas` pixel space (null when nothing usable was
+ * found) plus the preview raster itself, so callers can build a cropped
+ * thumbnail from it without a second decode.
  */
 function detectOnCanvas(canvas, previewSide = 760) {
   const scale = Math.min(1, previewSide / Math.max(canvas.width, canvas.height));
@@ -147,16 +149,20 @@ function detectOnCanvas(canvas, previewSide = 760) {
   // resampling a 570×760 preview down to 540×720 blurs the thin page border and
   // loses the closed-contour candidate entirely.
   const d = detectQuad(raster, { maxSide: Math.max(pw, ph) });
-  if (!d || !(d.confidence > 0.25) || d.source === 'full') return null;
-  const fixed = repairQuad(d.quad, pw, ph);
-  if (!fixed) return null;
-  const kx = canvas.width / pw, ky = canvas.height / ph;
-  return {
-    quad: fixed.quad.map((p) => ({ x: Math.round(p.x * kx), y: Math.round(p.y * ky) })),
-    confidence: d.confidence,
-    source: d.source,
-    repaired: fixed.repaired,
-  };
+  let det = null;
+  if (d && d.confidence > 0.25 && d.source !== 'full') {
+    const fixed = repairQuad(d.quad, pw, ph);
+    if (fixed) {
+      const kx = canvas.width / pw, ky = canvas.height / ph;
+      det = {
+        quad: fixed.quad.map((p) => ({ x: Math.round(p.x * kx), y: Math.round(p.y * ky) })),
+        confidence: d.confidence,
+        source: d.source,
+        repaired: fixed.repaired,
+      };
+    }
+  }
+  return { det, raster };
 }
 
 /**
@@ -174,15 +180,41 @@ export async function normalizeSourceBlob(blob) {
     throw new Error('DECODE_FAILED');
   }
   const sw = bmp.width || bmp.naturalWidth, sh = bmp.height || bmp.naturalHeight;
-  const canvas = drawToCanvas(bmp, sw, sh, MAX_SOURCE_SIDE);
+  // A plain JPEG already within the stored-size cap is kept byte-for-byte: no
+  // full-size canvas, no JPEG re-encode (that re-encode alone was ~0.4 s at
+  // 4× CPU throttle on a 12 MP still). Only the small detection preview is
+  // drawn, straight from the decoded bitmap. Everything else (PNG/WebP,
+  // oversized, EXIF-rotated pixels) goes through the canvas as before.
+  const keepOriginal = blob.type === 'image/jpeg' && Math.max(sw, sh) <= MAX_SOURCE_SIDE;
+  let canvas, outBlob = blob, width, height;
+  if (keepOriginal) {
+    canvas = drawToCanvas(bmp, sw, sh, 760);
+    width = sw; height = sh;
+  } else {
+    canvas = drawToCanvas(bmp, sw, sh, MAX_SOURCE_SIDE);
+    width = canvas.width; height = canvas.height;
+  }
   if (bmp.close) bmp.close();
-  let det = null;
-  try { det = detectOnCanvas(canvas); } catch (e) { det = null; }
+  let det = null, preview = null;
+  try {
+    const r = detectOnCanvas(canvas);
+    preview = r.raster;
+    det = r.det;
+  } catch (e) { det = null; }
+  if (det && keepOriginal) {
+    // detectOnCanvas works in `canvas` (the 760 px preview) coordinates.
+    const kx = width / canvas.width, ky = height / canvas.height;
+    if (kx !== 1 || ky !== 1) {
+      det = { ...det, quad: det.quad.map((p) => ({ x: Math.round(p.x * kx), y: Math.round(p.y * ky) })) };
+    }
+  }
   const framePaper = det ? 0 : borderPaperRatio(canvas);
-  const out = await new Promise((r) => canvas.toBlob(r, 'image/jpeg', 0.95));
-  const width = canvas.width, height = canvas.height;
+  if (!keepOriginal) {
+    const out = await new Promise((r) => canvas.toBlob(r, 'image/jpeg', 0.95));
+    outBlob = out || blob;
+  }
   canvas.width = 0; canvas.height = 0;
-  return { blob: out || blob, width, height, det, framePaper };
+  return { blob: outBlob, width, height, det, framePaper, preview };
 }
 
 export function defaultFilterName() { return 'auto'; }
@@ -267,6 +299,7 @@ export async function createPageFromPhoto(blob, {
     }
   }
   page._sourceBlob = src.blob; // transient, persisted by the caller
+  page._previewRaster = src.preview || null; // transient: tiny cropped thumbnail at capture time
   return page;
 }
 
@@ -279,7 +312,7 @@ export async function detectPageCorners(page, origBlob) {
   const fullW = page.srcW, fullH = page.srcH;
   const canvas = drawToCanvas(bmp, fullW, fullH, 760);
   if (bmp.close) bmp.close();
-  const det = detectOnCanvas(canvas, 760);
+  const { det } = detectOnCanvas(canvas, 760);
   const cw = canvas.width, ch = canvas.height;
   canvas.width = 0; canvas.height = 0;
   if (det) {
@@ -319,6 +352,35 @@ export function rasterToThumb(raster, maxSize = 148) {
   full.width = 0; full.height = 0;
   const url = c.toDataURL('image/jpeg', 0.72);
   c.width = 0; c.height = 0;
+  return url;
+}
+
+/**
+ * Thumbnail of the *cropped + enhanced* page, rendered from the small preview
+ * raster that `normalizeSourceBlob` already produced. Runs at ≤148 px, so it
+ * costs a few milliseconds — the editor and the camera's filmstrip can show
+ * the final crop the instant a shot lands instead of the raw, uncropped photo.
+ * `quad` is in the page's original pixel space (srcW × srcH).
+ */
+export async function previewThumb(raster, quad, page, srcW, srcH, maxSize = 148) {
+  if (!raster || !(srcW > 0) || !(srcH > 0)) return '';
+  const kx = raster.width / srcW, ky = raster.height / srcH;
+  const q = quad && quad.length === 4
+    ? quad.map((p) => ({ x: p.x * kx, y: p.y * ky }))
+    : null;
+  const { raster: warped } = warpAndRotate(raster, page, q, maxSize);
+  const res = await processPage(warped, {
+    quad: null,
+    rectified: true,
+    rotation: 0,
+    filter: page.filter || 'auto',
+    trimBorder: page.trimBorder !== false,
+    autoDeskew: page.autoDeskew !== false,
+    textCrop: page.textCrop !== false,
+  });
+  const url = rasterToThumb(res.raster, maxSize);
+  res.raster.data = null;
+  warped.data = null;
   return url;
 }
 
