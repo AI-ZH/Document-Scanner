@@ -15,6 +15,10 @@ import {
 } from './image.js';
 
 const clamp255 = (v) => (v < 0 ? 0 : v > 255 ? 255 : v);
+// 255 / max(24, v) for integer background levels — avoids 3 divisions per pixel
+// in the illumination-normalisation loop.
+const INV255 = new Float32Array(256);
+for (let i = 0; i < 256; i++) INV255[i] = 255 / Math.max(24, i);
 
 /** Build a 0..255 tone LUT between luminance percentiles [lo, hi] with gamma. */
 export function buildToneLut(raster, loPct = 0.004, hiPct = 0.996, gamma = 1) {
@@ -186,8 +190,10 @@ export function normalizeIllumination(raster, opts = {}) {
       let pk = (bl - 48) / 30;
       if (pk <= 0) continue;
       if (pk > 1) pk = 1; else pk = pk * pk * (3 - 2 * pk);
-      if (bR < 24) bR = 24; if (bG < 24) bG = 24; if (bB < 24) bB = 24;
-      let gR = 255 / bR, gG = 255 / bG, gB = 255 / bB;
+      // Gain lookup instead of three divisions per pixel (255 / max(24, v)).
+      let gR = INV255[bR < 24 ? 24 : (bR + 0.5) | 0];
+      let gG = INV255[bG < 24 ? 24 : (bG + 0.5) | 0];
+      let gB = INV255[bB < 24 ? 24 : (bB + 0.5) | 0];
       if (gR > maxGain) gR = maxGain; if (gG > maxGain) gG = maxGain; if (gB > maxGain) gB = maxGain;
       const k = strength * pk;
       gR = 1 + (gR - 1) * k; gG = 1 + (gG - 1) * k; gB = 1 + (gB - 1) * k;
@@ -280,6 +286,47 @@ export function unsharpMask(raster, amount = 0.5, threshold = 2) {
       data[p] = clamp255(data[p] + dlt);
       data[p + 1] = clamp255(data[p + 1] + dlt);
       data[p + 2] = clamp255(data[p + 2] + dlt);
+    }
+  }
+}
+
+/**
+ * Scanner sharpening: a fine 3×3 unsharp (stroke crispness) followed by a
+ * wider-radius unsharp (local contrast — ink pops off the paper). Both stages
+ * act on luminance only so colour stays untouched.
+ */
+export function sharpenScan(raster, opts = {}) {
+  const fine = opts.fine ?? 0.6;
+  const fineThr = opts.fineThr ?? 2;
+  const wide = opts.wide ?? 0.25;
+  const wideThr = opts.wideThr ?? 6;
+  const { width: w, height: h, data } = raster;
+  if (fine > 0.001) {
+    const L = toGray(raster);
+    const blur = blur3Gray(L, w, h);
+    for (let i = 0, p = 0; i < L.length; i++, p += 4) {
+      const diff = L[i] - blur[i];
+      if (diff > fineThr || diff < -fineThr) {
+        const dlt = diff * fine;
+        data[p] = clamp255(data[p] + dlt);
+        data[p + 1] = clamp255(data[p + 1] + dlt);
+        data[p + 2] = clamp255(data[p + 2] + dlt);
+      }
+    }
+  }
+  if (wide > 0.001) {
+    // Wide low-pass ≈ radius 2.2 px: two passes of the separable 3×3 blur.
+    const L = toGray(raster);
+    const b1 = blur3Gray(L, w, h);
+    const wideBlur = blur3Gray(b1, w, h);
+    for (let i = 0, p = 0; i < L.length; i++, p += 4) {
+      const diff = L[i] - wideBlur[i];
+      if (diff > wideThr || diff < -wideThr) {
+        const dlt = diff * wide;
+        data[p] = clamp255(data[p] + dlt);
+        data[p + 1] = clamp255(data[p + 1] + dlt);
+        data[p + 2] = clamp255(data[p + 2] + dlt);
+      }
     }
   }
 }

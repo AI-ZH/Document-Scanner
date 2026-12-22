@@ -36,7 +36,7 @@ import { trimToContent } from './content.js';
 import {
   normalizeIllumination,
   toGrayscaleInPlace,
-  unsharpMask,
+  sharpenScan,
   binarizeSauvola,
   despeckle,
   saturate,
@@ -218,7 +218,7 @@ export async function processPage(source, opts = {}, onStage = noop) {
       cleanResidue();
       await stage('enhance');
       await finishStraighten();
-      unsharpMask(raster, 0.5, 3);
+      sharpenScan(raster, opts.sharp);
       break;
     }
     case 'color': {
@@ -227,7 +227,7 @@ export async function processPage(source, opts = {}, onStage = noop) {
       saturate(raster, 1.06);
       await stage('enhance');
       await finishStraighten();
-      unsharpMask(raster, 0.35, 3);
+      sharpenScan(raster, { fine: 0.42, fineThr: 3, wide: 0.15, wideThr: 8, ...(opts.sharp || {}) });
       break;
     }
     case 'gray': {
@@ -236,7 +236,7 @@ export async function processPage(source, opts = {}, onStage = noop) {
       toGrayscaleInPlace(raster);
       await stage('enhance');
       await finishStraighten();
-      unsharpMask(raster, 0.5, 3);
+      sharpenScan(raster, opts.sharp);
       break;
     }
     case 'bw': {

@@ -45,10 +45,11 @@ import { buildZoomStops, sliderRange, DIGITAL_STOPS, MAX_ZOOM } from '../core/zo
 import { rankLensCandidates } from '../core/camera-devices.js';
 
 const FRAME_SIDE = 288;            // long side of the frame used for detection
-const DETECT_MS = 330;             // steady quad: ~3 Hz (keeps the phone cool)
-const DETECT_MS_TRACK = 165;       // quad moving: ~6 Hz — snappy tracking
-const DETECT_MS_SEARCH = 260;      // nothing found yet
-const DETECT_MS_AUTO = 180;        // ~5.5 Hz with auto-capture on
+const DETECT_MS = 240;             // steady quad: ~4 Hz (keeps the phone cool)
+const DETECT_MS_TRACK = 130;       // quad moving: ~7.5 Hz — snappy tracking
+const DETECT_MS_SEARCH = 200;      // nothing found yet
+const DETECT_MS_AUTO = 140;        // ~7 Hz with auto-capture on
+const DETECT_DUTY = 3.2;           // interval >= detection cost × DUTY (~24 % CPU cap)
 const STEADY_DEV = 0.02;           // quad change (rel. to frame diagonal) below which it counts as steady
 const STABLE_FRAMES_NEEDED = 5;
 const STABLE_MAX_DEVIATION = 0.03; // relative to frame diagonal
@@ -872,6 +873,13 @@ export class CameraScanner {
     if (this.autoCapture) ms = DETECT_MS_AUTO;
     else if (this.quad && this.misses === 0) ms = this.lastDev >= STEADY_DEV ? DETECT_MS_TRACK : DETECT_MS;
     else ms = this.quad ? DETECT_MS : DETECT_MS_SEARCH;
+    // Adaptive back-off: never let detection hog more than ~1/4 of the time.
+    // Fast devices get the snappy nominal cadence above; slow phones widen
+    // the interval automatically instead of dropping frames or heating up.
+    if (this.detMs > 0) {
+      const floor = Math.min(900, this.detMs * DETECT_DUTY);
+      if (ms < floor) ms = floor;
+    }
     this.timer = setTimeout(() => { this.timer = 0; this._tick(); }, ms);
   }
 
@@ -906,11 +914,15 @@ export class CameraScanner {
       this.frameCtx.imageSmoothingQuality = 'medium';
     }
     const fctx = this.frameCtx || fc.getContext('2d', { willReadFrequently: true });
+    const t0 = performance.now();
     fctx.drawImage(video, cropX, cropY, cropW, cropH, 0, 0, fw, fh);
     const img = fctx.getImageData(0, 0, fw, fh);
     const raster = { width: fw, height: fh, data: img.data };
     const det = detectQuad(raster, { maxSide: FRAME_SIDE, contourFallback: false });
     const now = performance.now();
+    // Smoothed per-frame cost (blit + readback + detection) for the duty-cycle cap.
+    const cost = now - t0;
+    this.detMs = this.detMs > 0 ? this.detMs * 0.7 + cost * 0.3 : cost;
 
     if (det.confidence > 0.25 && det.source !== 'full') {
       const kx = cropW / fw, ky = cropH / fh;

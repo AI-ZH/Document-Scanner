@@ -301,6 +301,98 @@ test('detectQuad handles wood grain, pale-strip leak and a page running off-fram
   }
 });
 
+/**
+ * From a real user photo: the sheet lies on a pale tiled floor that touches
+ * the sheet along its left edge and runs off the bottom/left viewfinder, so
+ * the bright blob merges paper and tile and the page is cut by the frame.
+ */
+function makeTileMergeScene(w = 640, h = 480) {
+  const r = createRaster(w, h);
+  const rnd = lcg(777);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const streak = 0.5 + 0.5 * Math.sin(x * 0.09 + Math.sin(y * 0.02 + x * 0.015) * 2.1);
+      const v = Math.max(34, Math.min(150, 76 + 30 * streak + 14 * (y / h) + (rnd() - 0.5) * 7));
+      const p = (y * w + x) * 4;
+      r.data[p] = Math.min(255, v * 1.16); r.data[p + 1] = v * 0.86; r.data[p + 2] = v * 0.6; r.data[p + 3] = 255;
+    }
+  }
+  const paper = [
+    { x: 246, y: 138 }, { x: 598, y: 152 }, { x: 602, y: h + 4 }, { x: 208, y: h + 4 },
+  ];
+  const tile = [
+    { x: -4, y: 236 }, { x: 238, y: 236 }, { x: 204, y: h + 4 }, { x: -4, y: h + 4 },
+  ];
+  const inside = (quad, x, y) => {
+    let sign = 0;
+    for (let i = 0; i < 4; i++) {
+      const a = quad[i], b = quad[(i + 1) % 4];
+      const c = (b.x - a.x) * (y - a.y) - (b.y - a.y) * (x - a.x);
+      if (Math.abs(c) < 1e-9) continue;
+      const s = Math.sign(c);
+      if (sign === 0) sign = s; else if (s !== sign) return false;
+    }
+    return true;
+  };
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const px = x + 0.5, py = y + 0.5;
+      const p = (y * w + x) * 4;
+      if (inside(tile, px, py)) {
+        const n = (rnd() - 0.5) * 6;
+        const base = 208 + 8 * (y / h) - 14 * (x / w) + n;
+        r.data[p] = base; r.data[p + 1] = base + 1; r.data[p + 2] = base - 2;
+      }
+      if (inside(paper, px, py)) {
+        const n = (rnd() - 0.5) * 5;
+        const base = 243 - 12 * (y / h) + n;
+        r.data[p] = base - 1; r.data[p + 1] = base + 1; r.data[p + 2] = base + 2;
+      }
+    }
+  }
+  // table rules + handwritten strokes on the sheet
+  for (let row = 0; row < 6; row++) {
+    const y = 190 + row * 46;
+    for (let x = 250; x < 590; x++) {
+      const yy = Math.round(y + (x - 250) * 0.03);
+      if (!inside(paper, x + 0.5, yy + 0.5)) continue;
+      for (let dy = 0; dy < 2; dy++) {
+        const p = ((yy + dy) * w + x) * 4;
+        r.data[p] = 72; r.data[p + 1] = 72; r.data[p + 2] = 78;
+      }
+    }
+  }
+  return { raster: r, quad: [{ x: 246, y: 138 }, { x: 598, y: 152 }, { x: 601, y: h }, { x: 207, y: h }] };
+}
+
+test('detectQuad isolates a sheet cut by the frame from a merged pale floor tile', () => {
+  const { raster, quad } = makeTileMergeScene();
+  const det = detectQuad(raster);
+  assert.equal(det.source, 'bright', `source ${det.source}`);
+  assert.ok(det.confidence > 0.85, `confidence ${det.confidence.toFixed(2)}`);
+  for (let i = 0; i < 4; i++) {
+    const err = Math.hypot(det.quad[i].x - quad[i].x, det.quad[i].y - quad[i].y);
+    assert.ok(err < 14, `corner ${i} off by ${err.toFixed(1)}px (${JSON.stringify(det.quad[i])})`);
+  }
+  // live camera scale (288 px long side): the same crop must come out.
+  const sw = 288, sh = 216;
+  const small = createRaster(sw, sh);
+  for (let y = 0; y < sh; y++) for (let x = 0; x < sw; x++) {
+    const sx = Math.min(raster.width - 1, Math.floor((x * raster.width) / sw));
+    const sy = Math.min(raster.height - 1, Math.floor((y * raster.height) / sh));
+    const sp = (sy * raster.width + sx) * 4, dp = (y * sw + x) * 4;
+    for (let c = 0; c < 4; c++) small.data[dp + c] = raster.data[sp + c];
+  }
+  const det2 = detectQuad(small, { maxSide: 288 });
+  assert.equal(det2.source, 'bright', `small source ${det2.source}`);
+  assert.ok(det2.confidence > 0.85, `small confidence ${det2.confidence.toFixed(2)}`);
+  const kx = sw / raster.width, ky = sh / raster.height;
+  for (let i = 0; i < 4; i++) {
+    const err = Math.hypot(det2.quad[i].x - quad[i].x * kx, det2.quad[i].y - quad[i].y * ky);
+    assert.ok(err < 8, `small corner ${i} off by ${err.toFixed(1)}px`);
+  }
+});
+
 test('estimateSkew recovers a synthetic skew angle', () => {
   // horizontal dark "text lines" then rotate the whole page clockwise.
   const r = createRaster(700, 900, 252, 252, 252);

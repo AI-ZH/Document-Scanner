@@ -2,6 +2,55 @@
 
 All notable changes to **Document Scanner** are documented here.
 
+## v2.8.0 — 2026-12-22
+
+"Sharper edges, faster frames, crisper scans" release: edge detection on hard real photos,
+a several-times faster detector, and higher-resolution / sharper output.
+
+### Edge detection accuracy
+- **Two-level paper threshold.** A pale tiled floor or light wall touching the sheet used to
+  merge with the paper into one bright blob. The paper mask now also thresholds the bright
+  class on its own (`otsuAbove`) and keeps the cleaner of the two candidates, so the sheet is
+  separated from pale backgrounds instead of being swallowed by them.
+- **Frame-completed quads.** When the sheet is cut by the viewfinder (a page running off the
+  bottom of the photo), the missing sides used to be extrapolated from noise or dropped. The
+  frame border now stands in for those sides (`frameCutLines` + `ransacQuad(..., cutLines)`);
+  the extrapolated and frame-completed quads compete and the winner is picked by
+  **confidence × agreement with the paper mask (IoU)**. This fixes the "wrong trapezoid"
+  regression on cut pages while keeping true extrapolation for pages whose corner is out of
+  frame (`makeHardScene` still accurate to < 10 px).
+- **Frame-contact edge step.** `edgeStepScore` skips sampling points that fall outside the
+  frame instead of counting them as misses (a border-touching side could never pass 0.42).
+- Real-photo results on the benchmark set: A4 form on a tiled floor cut by the frame
+  0.46 "outline" → 0.98 bright quad; 12 MP photo of the same scene "full frame" → 0.99 clipped
+  quad (still and live); other fixtures unchanged.
+
+### Response speed
+- `extractContourLoops` rewritten on reusable typed arrays (no `Map` + per-vertex arrays),
+  and the edge fallback is skipped when the paper-region quad is already confident — a 760 px
+  detection frame drops from ~157 ms to ~44 ms, a 288 px live frame from ~17 ms to ~9 ms
+  (benchmark machine, Node).
+- Illumination normalisation replaced three divisions per pixel with a lookup table;
+  `warpPerspective`, `rotateArbitrary` and `rotateInPlace` step their sampling coordinates
+  incrementally per row and divide once per pixel.
+- Live camera cadence: steady ~4 Hz, tracking ~7.5 Hz, auto-capture ~7 Hz, plus a duty-cycle
+  guard (`interval ≥ 3.2 × measured frame cost`) so slow phones back off automatically
+  instead of heating up.
+
+### Scan clarity
+- Two-scale sharpening (`sharpenScan`): fine 3×3 unsharp for stroke crispness + wider-radius
+  unsharp for local contrast (auto / grayscale; colour gets a lighter version). No halos on
+  table lines or coloured header bands.
+- Stored page bitmaps up to **3000 px** on the long side (was 2600) — an A4 page that fills
+  the frame is now ≈ 255 DPI instead of ≈ 220 DPI, keeping close-up captures at near-native
+  detail.
+
+### Tests
+- Unit tests: 56 (new synthetic scene "sheet cut by the frame merged with a pale floor tile",
+  verified at both 640 px still and 288 px live scale; plus the existing corner-extrapolation
+  hard scene).
+- E2E: 98 checks — all pass (screenshots refreshed).
+
 ## v2.7.0 — 2026-12-22
 
 "Polish" release: inspect scans up close with preview zoom, remembered export options, and

@@ -72,6 +72,28 @@ function otsuFromHist(hist) {
   return best;
 }
 
+/**
+ * Otsu threshold restricted to values above `lo`. Used to split the bright
+ * class once more: real paper vs merely pale mid-tones (floor, wall, pale wood).
+ */
+function otsuAbove(hist, lo) {
+  let total = 0, sum = 0;
+  for (let v = lo + 1; v < 256; v++) { total += hist[v]; sum += v * hist[v]; }
+  if (total <= 0) return -1;
+  let wB = 0, sB = 0, best = -1, bestVar = -1;
+  for (let t = lo + 1; t < 255; t++) {
+    wB += hist[t];
+    if (wB === 0) continue;
+    const wF = total - wB;
+    if (wF === 0) break;
+    sB += t * hist[t];
+    const mB = sB / wB, mF = (sum - sB) / wF;
+    const v = wB * wF * (mB - mF) * (mB - mF);
+    if (v > bestVar) { bestVar = v; best = t; }
+  }
+  return best;
+}
+
 /** Downsample RGBA raster into gray + chroma planes of size w×h (area sampling). */
 function samplePlanes(raster, w, h, gray, chroma) {
   const { width: sw, height: sh, data } = raster;
@@ -574,89 +596,104 @@ function quadAspectOk(quad) {
  *
  * Returns arrays of [x, y] points at half-pixel grid coordinates.
  */
+// Reusable typed-array storage for the contour graph (avoids allocating a Map
+// and thousands of tiny arrays on every detection frame).
+const _loopBuf = { cap: 0, head: null, entSeg: null, entNext: null, ends: null, used: null };
+
+function growLoopBuf(n) {
+  const b = _loopBuf;
+  const cap = Math.max(4096, b.cap * 2, n);
+  const ends = new Int32Array(cap * 2); if (b.ends) ends.set(b.ends); b.ends = ends;
+  const entSeg = new Int32Array(cap * 2); if (b.entSeg) entSeg.set(b.entSeg); b.entSeg = entSeg;
+  const entNext = new Int32Array(cap * 2); if (b.entNext) entNext.set(b.entNext); b.entNext = entNext;
+  const used = new Uint8Array(cap); if (b.used) used.set(b.used); b.used = used;
+  b.cap = cap;
+}
+
 function extractContourLoops(bin, w, h) {
   const hEdges = (h + 1) * w;
-  const hId = (x, y) => y * w + x;
-  const vId = (x, y) => hEdges + x * h + y;
-  const endpointXY = (id) => {
-    if (id < hEdges) {
-      const y = (id / w) | 0;
-      return [(id - y * w) + 0.5, y];
-    }
-    const v = id - hEdges;
-    const x = (v / h) | 0;
-    return [x, (v - x * h) + 0.5];
-  };
+  const V = hEdges + w * h + 4;
+  const b = _loopBuf;
+  if (!b.head || b.head.length < V) b.head = new Int32Array(V);
+  const head = b.head;
+  head.fill(-1, 0, V);
+  let segCount = 0;
 
-  const ends = [];
-  const adj = new Map();
-  const addSegment = (a, b) => {
-    const sid = ends.length / 2;
-    ends.push(a, b);
-    let list = adj.get(a);
-    if (!list) { list = []; adj.set(a, list); }
-    list.push(sid);
-    list = adj.get(b);
-    if (!list) { list = []; adj.set(b, list); }
-    list.push(sid);
+  const addSegment = (a, bb) => {
+    if (segCount >= b.cap) growLoopBuf(segCount + 1);
+    const sid = segCount++;
+    b.ends[sid * 2] = a; b.ends[sid * 2 + 1] = bb;
+    let e = sid * 2;
+    b.entSeg[e] = sid; b.entNext[e] = head[a]; head[a] = e;
+    e++;
+    b.entSeg[e] = sid; b.entNext[e] = head[bb]; head[bb] = e;
   };
 
   for (let y = 0; y < h - 1; y++) {
     const row = y * w;
     for (let x = 0; x < w - 1; x++) {
       const i = row + x;
-      const code = (bin[i] ? 1 : 0) | (bin[i + 1] ? 2 : 0) |
-        (bin[i + w + 1] ? 4 : 0) | (bin[i + w] ? 8 : 0);
+      const p0 = bin[i] ? 1 : 0, p1 = bin[i + 1] ? 1 : 0;
+      const p3 = bin[i + w + 1] ? 1 : 0, p2 = bin[i + w] ? 1 : 0;
+      const code = p0 | (p1 << 1) | (p3 << 2) | (p2 << 3);
       if (code === 0 || code === 15) continue;
 
-      const T = hId(x, y), R = vId(x + 1, y);
-      const B = hId(x, y + 1), L = vId(x, y);
-      const t = (code & 1) !== ((code >> 1) & 1);
-      const r = ((code >> 1) & 1) !== ((code >> 2) & 1);
-      const b = ((code >> 3) & 1) !== ((code >> 2) & 1);
-      const l = (code & 1) !== ((code >> 3) & 1);
-      const edges = [];
-      if (t) edges.push(T);
-      if (r) edges.push(R);
-      if (b) edges.push(B);
-      if (l) edges.push(L);
+      const T = row + x;                    // hId(x, y)
+      const R = hEdges + (x + 1) * h + y;   // vId(x + 1, y)
+      const B = row + w + x;                // hId(x, y + 1)
+      const L = hEdges + x * h + y;         // vId(x, y)
+      const t = p0 !== p1, r = p1 !== p3, b2 = p2 !== p3, l = p0 !== p2;
 
-      if (edges.length === 2) {
-        addSegment(edges[0], edges[1]);
-      } else if (edges.length === 4) {
+      if (t && r && b2 && l) {
         // Checkerboard saddles: connect diagonally equal foreground corners so
         // a one-pixel diagonal bridge does not merge unrelated contours.
         if (code === 5) { addSegment(T, L); addSegment(R, B); }
         else { addSegment(T, R); addSegment(L, B); }
+        continue;
       }
+      // Walk the (exactly two) crossed sides.
+      let first = -1;
+      if (t) { if (first < 0) first = T; else addSegment(first, T); }
+      if (r) { if (first < 0) first = R; else addSegment(first, R); }
+      if (b2) { if (first < 0) first = B; else addSegment(first, B); }
+      if (l) { if (first < 0) first = L; else addSegment(first, L); }
     }
   }
 
-  const segCount = ends.length / 2;
-  const used = new Uint8Array(segCount);
+  const used = b.used;
+  used.fill(0, 0, segCount);
   const loops = [];
+  const ptOf = (id) => {
+    if (id < hEdges) {
+      const y = (id / w) | 0;
+      return [(id - y * w) + 0.5, y];
+    }
+    const v = id - hEdges;
+    const px = (v / h) | 0;
+    return [px, (v - px * h) + 0.5];
+  };
+  const ends = b.ends;
+
   for (let sid = 0; sid < segCount; sid++) {
     if (used[sid]) continue;
     const start = ends[sid * 2];
     let current = sid;
     let end = ends[sid * 2 + 1];
-    const pts = [endpointXY(start), endpointXY(end)];
+    const pts = [ptOf(start), ptOf(end)];
     let closed = false;
 
     for (let guard = 0; guard < segCount + 1; guard++) {
       if (end === start) { closed = true; break; }
-      const list = adj.get(end);
       let next = -1;
-      if (list) {
-        for (const candidate of list) {
-          if (candidate !== current && !used[candidate]) { next = candidate; break; }
-        }
+      for (let e = head[end]; e !== -1; e = b.entNext[e]) {
+        const candidate = b.entSeg[e];
+        if (candidate !== current && !used[candidate]) { next = candidate; break; }
       }
       if (next < 0) break;
       used[current] = 1;
-      const a = ends[next * 2], b = ends[next * 2 + 1];
-      if (a === end) { end = b; pts.push(endpointXY(b)); }
-      else if (b === end) { end = a; pts.push(endpointXY(a)); }
+      const a = ends[next * 2], bb = ends[next * 2 + 1];
+      if (a === end) { end = bb; pts.push(ptOf(bb)); }
+      else if (bb === end) { end = a; pts.push(ptOf(a)); }
       else break;
       current = next;
     }
@@ -665,7 +702,7 @@ function extractContourLoops(bin, w, h) {
     if (closed && pts.length >= 12) loops.push(pts);
   }
 
-  loops.sort((a, b) => b.length - a.length);
+  loops.sort((a, b2) => b2.length - a.length);
   return loops.slice(0, 16);
 }
 
@@ -812,6 +849,38 @@ function gradientCandidate(S, w, h, opts, compsOut) {
   return best;
 }
 
+/** Point-in-convex-quad test (corners ordered by orderCorners). */
+function insideQuad(q, x, y) {
+  let pos = 0, neg = 0;
+  for (let i = 0; i < 4; i++) {
+    const a = q[i], b = q[(i + 1) % 4];
+    const c = (b.x - a.x) * (y - a.y) - (b.y - a.y) * (x - a.x);
+    if (c > 0) pos++; else if (c < 0) neg++;
+  }
+  return pos === 0 || neg === 0;
+}
+
+/**
+ * Agreement between a quad and the paper mask it was fitted to (IoU on a
+ * coarse grid). A quad that leaves a chunk of the sheet outside — e.g. RANSAC
+ * latching onto an interior line when the page is cut by the viewfinder —
+ * scores low here, while a tight fit scores near 1.
+ */
+function maskIoU(quad, label, L, w, h) {
+  const step = Math.max(2, Math.round(Math.min(w, h) / 110));
+  let inter = 0, uni = 0;
+  for (let y = 0; y < h; y += step) {
+    const row = y * w;
+    for (let x = 0; x < w; x += step) {
+      const m = label[row + x] === L;
+      const q = insideQuad(quad, x + 0.5, y + 0.5);
+      if (m && q) inter++;
+      if (m || q) uni++;
+    }
+  }
+  return uni ? inter / uni : 0;
+}
+
 /* ------------------------------------------------- strategy 2: paper region */
 
 /** Bilinear sample of an 8-bit plane, clamping at the borders. */
@@ -867,13 +936,48 @@ function outerBoundary(label, comp, w, h, ext, stack) {
 }
 
 /**
+ * Frame sides that cut the component — a sheet that runs past the viewfinder
+ * has no boundary pixels there (outerBoundary skips them), so RANSAC alone
+ * can never find its 4th side. Returns one line {nx,ny,d} per touched side
+ * (same normal form as ransacQuad's fitted lines), only when the contact is
+ * a substantial run along that border (not a stray corner touching it).
+ */
+function frameCutLines(label, comp, w, h) {
+  const L = comp.label;
+  const need = Math.max(6, Math.round(0.10 * Math.min(w, h)));
+  const out = [];
+  if (comp.minY <= 0) {
+    let c = 0; for (let x = comp.minX; x <= comp.maxX; x++) if (label[x] === L) c++;
+    if (c >= need) out.push({ nx: 0, ny: 1, d: 0 });
+  }
+  if (comp.maxY >= h - 1) {
+    let c = 0; const row = (h - 1) * w;
+    for (let x = comp.minX; x <= comp.maxX; x++) if (label[row + x] === L) c++;
+    if (c >= need) out.push({ nx: 0, ny: 1, d: h - 1 });
+  }
+  if (comp.minX <= 0) {
+    let c = 0; for (let y = comp.minY; y <= comp.maxY; y++) if (label[y * w] === L) c++;
+    if (c >= need) out.push({ nx: 1, ny: 0, d: 0 });
+  }
+  if (comp.maxX >= w - 1) {
+    let c = 0; for (let y = comp.minY; y <= comp.maxY; y++) if (label[y * w + w - 1] === L) c++;
+    if (c >= need) out.push({ nx: 1, ny: 0, d: w - 1 });
+  }
+  return out;
+}
+
+/**
  * Fit the 4 dominant straight lines of a contour with sequential RANSAC (PCA
  * refinement per line) and intersect them into a quad. A bright mask often
  * leaks into a light table / wooden desk, or the paper may touch the frame —
  * the leaked blobs are irregular and lose the vote against the long, straight
  * paper sides. Deterministic RNG keeps live tracking stable frame to frame.
+ *
+ * `cutLines` (from frameCutLines) stand in for the sides of a page that was
+ * cut off by the viewfinder: RANSAC only has to supply the remaining
+ * (4 − cutLines.length) real paper edges.
  */
-function ransacQuad(ptsIn, w, h) {
+function ransacQuad(ptsIn, w, h, cutLines = []) {
   const total = ptsIn.length / 2;
   if (total < 24) return null;
   // Deterministic LCG — same frame gives the same quad (stable live tracking).
@@ -903,8 +1007,9 @@ function ransacQuad(ptsIn, w, h) {
   const inl = new Uint8Array(count);
   const lines = [];
   const TRIALS = 160;
+  const need = Math.max(0, 4 - cutLines.length);
 
-  for (let li = 0; li < 4 && aliveN >= 10; li++) {
+  for (let li = 0; li < need && aliveN >= 10; li++) {
     let bestScore = -1, bNx = 0, bNy = 0, bC = 0;
     for (let t = 0; t < TRIALS; t++) {
       const ia = alive[(rnd() * aliveN) | 0], ib = alive[(rnd() * aliveN) | 0];
@@ -964,10 +1069,10 @@ function ransacQuad(ptsIn, w, h) {
     }
     aliveN = w2;
   }
-  if (lines.length < 4) return null;
+  if (lines.length + cutLines.length < 4) return null;
 
   // Opposite sides of a quad are roughly parallel → pair lines by |dot| of normals.
-  const L = lines.slice(0, 4);
+  const L = lines.slice(0, need).concat(cutLines).slice(0, 4);
   const dotAbs = (a, b) => Math.abs(a.nx * b.nx + a.ny * b.ny);
   const pairings = [[[0, 1], [2, 3]], [[0, 2], [1, 3]], [[0, 3], [1, 2]]];
   let bestPair = null, bestS = -1;
@@ -1013,13 +1118,18 @@ function edgeStepScore(quad, S, w, h) {
     for (let k = 0; k < K; k++) {
       const t = 0.06 + (0.88 * k) / (K - 1);
       const px = a.x + (b.x - a.x) * t, py = a.y + (b.y - a.y) * t;
-      const vin = bilinear(smooth, w, h, px - ox * off, py - oy * off);
-      const vout = bilinear(smooth, w, h, px + ox * off, py + oy * off);
+      const ix = px - ox * off, iy = py - oy * off, jx = px + ox * off, jy = py + oy * off;
+      // A side that lies on the frame border has no pixels on the outside:
+      // skip it instead of counting a guaranteed miss, otherwise a clipped
+      // page (sheet running past the viewfinder) can never pass the check.
+      if (ix < 0 || iy < 0 || ix > w - 1 || iy > h - 1 || jx < 0 || jy < 0 || jx > w - 1 || jy > h - 1) continue;
+      const vin = bilinear(smooth, w, h, ix, iy);
+      const vout = bilinear(smooth, w, h, jx, jy);
       total++;
       if (vin - vout > 11) hit++;
     }
   }
-  return total ? hit / total : 0;
+  return total >= 8 ? hit / total : 0;
 }
 
 /** Effective crop area after clamping the quad to the frame. */
@@ -1064,81 +1174,134 @@ function brightCandidate(S, w, h, opts, compsOut) {
   if (diff < 12) return null;             // not a two-class scene
   if (fracHigh < 0.05 || fracHigh > 0.95) return null;
 
-  for (let i = 0; i < n; i++) mask[i] = score[i] > thr ? 1 : 0;
-  // One opening pass removes text specks while keeping thin page corners.
-  erode3(mask, w, h, tmpB, tmpC);
-  dilate3(tmpC, w, h, tmpB, mask);
-
-  components(mask, w, h, label, stack, compsOut);
-  const frameArea = n;
-  const cands = compsOut
-    .filter((c) => c.count >= frameArea * 0.05 && c.bboxArea <= frameArea * 0.995 && c.count >= c.bboxArea * 0.35)
-    .sort((a, b) => b.count - a.count)
-    .slice(0, 2);
-  if (!cands.length) return null;
-
   const ext = S.bin0;       // scratch byte plane (no longer needed from gradient pass)
   const minConf = opts.minConfidence ?? 0.28;
-  let best = null;
+  const frameArea = n;
 
-  for (const comp of cands) {
-    const pts = outerBoundary(label, comp, w, h, ext, stack);
-    const raw = ransacQuad(pts, w, h);
-    if (!raw) continue;
-    let quad = orderCorners(raw);
-    // Corners may sit slightly outside the viewfinder (paper runs off-frame),
-    // but reject wild extrapolations.
-    let wild = false;
-    for (const p of quad) {
-      if (p.x < -0.3 * w || p.x > 1.3 * w || p.y < -0.3 * h || p.y > 1.3 * h) { wild = true; break; }
-    }
-    if (wild) continue;
-    if (!isConvexQuad(quad) || !quadAngleOk(quad) || !quadAspectOk(quad)) continue;
-    const areaRatio = clampedAreaRatio(quad, w, h);
-    if (areaRatio < 0.06 || areaRatio > MAX_CROP_AREA) continue;
+  const evalThreshold = (t) => {
+    for (let i = 0; i < n; i++) mask[i] = score[i] > t ? 1 : 0;
+    // One opening pass removes text specks while keeping thin page corners.
+    erode3(mask, w, h, tmpB, tmpC);
+    dilate3(tmpC, w, h, tmpB, mask);
 
-    const step = edgeStepScore(quad, S, w, h);
-    if (step < 0.42) continue;
-    const contrast = insideOutsideDiff(quad, score, w, h);
-    if (contrast.count >= 6 && contrast.diff < 10) continue;
+    components(mask, w, h, label, stack, compsOut);
+    const cands = compsOut
+      .filter((c) => c.count >= frameArea * 0.05 && c.bboxArea <= frameArea * 0.995 && c.count >= c.bboxArea * 0.35)
+      .sort((a, b) => b.count - a.count)
+      .slice(0, 2);
+    if (!cands.length) return { best: null, touch: false };
+    // Does the winning blob run into the frame border? Then it may be the
+    // sheet fused with a pale floor / wall behind it.
+    const touch = cands.some((c) => c.minX <= 1 || c.minY <= 1 || c.maxX >= w - 2 || c.maxY >= h - 2);
+    let best = null;
 
-    const fill = Math.min(1, comp.count / Math.max(1, comp.bboxArea));
-    const cConf = Math.min(1, Math.max(0, contrast.diff - 6) / 60);
-    const conf = 0.58 * step + 0.30 * cConf + 0.12 * Math.min(1, areaRatio / 0.4);
-    if (conf < minConf) continue;
-    if (!best || conf > best.conf) {
-      best = {
+    // Validate a raw RANSAC quad (already ordered corners) and score it.
+    const accept = (quad, comp, clippedByFrame) => {
+      // Corners may sit slightly outside the viewfinder (paper runs off-frame),
+      // but reject wild extrapolations.
+      for (const p of quad) {
+        if (p.x < -0.3 * w || p.x > 1.3 * w || p.y < -0.3 * h || p.y > 1.3 * h) return null;
+      }
+      if (!isConvexQuad(quad) || !quadAngleOk(quad) || !quadAspectOk(quad)) return null;
+      const areaRatio = clampedAreaRatio(quad, w, h);
+      if (areaRatio < 0.06 || areaRatio > MAX_CROP_AREA) return null;
+
+      const step = edgeStepScore(quad, S, w, h);
+      if (step < 0.42) return null;
+      const contrast = insideOutsideDiff(quad, score, w, h);
+      if (contrast.count >= 6 && contrast.diff < 10) return null;
+
+      const fill = Math.min(1, comp.count / Math.max(1, comp.bboxArea));
+      const cConf = Math.min(1, Math.max(0, contrast.diff - 6) / 60);
+      const conf = 0.58 * step + 0.30 * cConf + 0.12 * Math.min(1, areaRatio / 0.4);
+      if (conf < minConf) return null;
+      return {
         quad, conf, areaRatio, method: 'bright', support: step, fill,
-        clipped: frameContactCount(quad, w, h) >= 1,
+        clipped: clippedByFrame || frameContactCount(quad, w, h) >= 1,
       };
-    }
-  }
+    };
 
-  // Legacy fallback: convex hull → 4 corners (works on simple, clean scenes
-  // when RANSAC cannot find 4 straight sides, e.g. very rounded contours).
-  if (!best) {
-    const comp = cands[0];
-    const pts2 = boundaryPoints(label, comp, w, h);
-    if (pts2.length >= 12) {
-      const pq = pointsToQuad(pts2, w, h);
-      if (pq) {
-        const { quad, method } = pq;
-        if (quadAspectOk(quad) && !touchesFrame(quad, w, h)) {
-          const areaRatio = quadArea(quad) / frameArea;
-          if (areaRatio >= 0.06 && areaRatio <= MAX_CROP_AREA) {
-            const contrast = insideOutsideDiff(quad, gray, w, h);
-            if (!(contrast.count >= 8 && contrast.diff < 8)) {
-              const support = edgeSupport(quad, mask, w, h);
-              const fill = Math.min(1, comp.count / Math.max(1, comp.bboxArea));
-              let conf = 0.52 + 0.26 * Math.min(1, contrast.diff / 70) + 0.14 * fill + 0.08 * support;
-              if (method === 'rect') conf *= 0.9;
-              if (conf >= minConf) {
-                best = { quad, conf, areaRatio, method: 'bright', support, clipped: frameContactCount(quad, w, h) >= 1 };
+    for (const comp of cands) {
+      const pts = outerBoundary(label, comp, w, h, ext, stack);
+      const scored = (raw, clippedByFrame) => {
+        if (!raw) return null;
+        const c = accept(orderCorners(raw), comp, clippedByFrame);
+        if (!c) return null;
+        c.iou = maskIoU(c.quad, label, comp.label, w, h);
+        c.rank = c.conf * (0.5 + 0.5 * c.iou);
+        return c;
+      };
+      // 1) Pure edge extrapolation: all 4 sides come from real paper edges,
+      //    so a sheet running past the viewfinder keeps its true corner.
+      let cand = scored(ransacQuad(pts, w, h), false);
+      // 2) Frame-completed quad: when the mask is cut by the viewfinder, the
+      //    frame border can stand in for the missing sides. Both candidates
+      //    are ranked by confidence × mask agreement, so a proper extrapolated
+      //    outline wins when it explains the mask, and a quad that only
+      //    covers part of the sheet loses.
+      const cut = frameCutLines(label, comp, w, h);
+      if (cut.length) {
+        const c2 = scored(ransacQuad(pts, w, h, cut), true);
+        if (c2 && (!cand || c2.rank > cand.rank)) cand = c2;
+      }
+      if (cand && (!best || cand.rank > best.rank)) best = cand;
+    }
+
+    // Legacy fallback: convex hull → 4 corners (works on simple, clean scenes
+    // when RANSAC cannot find 4 straight sides, e.g. very rounded contours).
+    if (!best) {
+      const comp = cands[0];
+      const pts2 = boundaryPoints(label, comp, w, h);
+      if (pts2.length >= 12) {
+        const pq = pointsToQuad(pts2, w, h);
+        if (pq) {
+          const { quad, method } = pq;
+          if (quadAspectOk(quad) && !touchesFrame(quad, w, h)) {
+            const areaRatio = quadArea(quad) / frameArea;
+            if (areaRatio >= 0.06 && areaRatio <= MAX_CROP_AREA) {
+              const contrast = insideOutsideDiff(quad, gray, w, h);
+              if (!(contrast.count >= 8 && contrast.diff < 8)) {
+                const support = edgeSupport(quad, mask, w, h);
+                const fill = Math.min(1, comp.count / Math.max(1, comp.bboxArea));
+                let conf = 0.52 + 0.26 * Math.min(1, contrast.diff / 70) + 0.14 * fill + 0.08 * support;
+                if (method === 'rect') conf *= 0.9;
+                if (conf >= minConf) {
+                  best = { quad, conf, areaRatio, method: 'bright', support, clipped: frameContactCount(quad, w, h) >= 1 };
+                }
               }
             }
           }
         }
       }
+    }
+    return { best, touch };
+  };
+
+  const pickBetter = (a, b) => {
+    if (!a) return b;
+    if (!b) return a;
+    if (a.clipped !== b.clipped) {
+      const open = a.clipped ? b : a, clip = a.clipped ? a : b;
+      return clip.conf > open.conf + 0.1 ? clip : open;
+    }
+    return b.conf > a.conf ? b : a;
+  };
+
+  // Pass 1 — global Otsu split between "bright" and "dark".
+  const r1 = evalThreshold(thr);
+  let best = r1.best;
+
+  // Pass 2 — paper-only threshold. When the first mask merges the sheet with
+  // a pale floor / wall / light table (their paperness sits between the dark
+  // desk and real paper), the contour and its RANSAC lines describe the
+  // merged blob and the page is lost. Splitting the bright class once more
+  // isolates the paper; the two candidates are then compared (an unclipped
+  // outline beats a clipped region unless the clipped one is far stronger).
+  if (!best || best.clipped || r1.touch || best.conf < 0.8) {
+    const t2 = otsuAbove(hist, thr);
+    if (t2 >= thr + 12) {
+      const r2 = evalThreshold(t2);
+      best = pickBetter(best, r2.best);
     }
   }
   return best;
@@ -1179,7 +1342,9 @@ export function detectQuad(raster, opts = {}) {
   // A paper-region quad that touches the frame border is often a pale
   // background (floor, table top) merged with the sheet, so ask the contour
   // strategy as well and let a properly closed page outline win.
-  if (!best || best.conf < 0.6 || best.clipped) {
+  // A frame-clipped quad whose mask fits it tightly (high conf) is trusted on
+  // its own: the edge strategies are then pure extra CPU on every preview frame.
+  if (!best || best.conf < 0.6 || (best.clipped && best.conf < 0.93)) {
     try {
       const g = edgeBest = gradientCandidate(S, w, h, opts, comps);
       if (g) {

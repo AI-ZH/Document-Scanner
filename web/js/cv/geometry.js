@@ -258,13 +258,18 @@ export function warpPerspective(src, quad, outW, outH) {
   const maxX = sw - 1, maxY = sh - 1;
   let q = 0;
   const invW = 1 / outW, invH = 1 / outH;
+  // Row-linear numerics: u = (x + 0.5) * invW makes the projective numerators
+  // and denominator affine in x, so each row steps them incrementally and
+  // divides once per pixel instead of twice.
+  const dnx = a * invW, dny = d * invW, dnw = g * invW;
   for (let y = 0; y < outH; y++) {
     const v = (y + 0.5) * invH;
-    for (let x = 0; x < outW; x++) {
-      const u = (x + 0.5) * invW;
-      const w = g * u + h * v + 1;
-      let sx = (a * u + b * v + c) / w - 0.5; // -0.5 to align with pixel centers
-      let sy = (d * u + e * v + f) / w - 0.5;
+    const bx = b * v + c + dnx * 0.5, by = e * v + f + dny * 0.5, bw = h * v + 1 + dnw * 0.5;
+    let nx = bx, ny = by, nw = bw;
+    for (let x = 0; x < outW; x++, nx += dnx, ny += dny, nw += dnw) {
+      const iw = 1 / nw;
+      let sx = nx * iw - 0.5; // -0.5 to align with pixel centers
+      let sy = ny * iw - 0.5;
       if (sx < 0) sx = 0; else if (sx > maxX) sx = maxX;
       if (sy < 0) sy = 0; else if (sy > maxY) sy = maxY;
       const x0 = sx | 0, y0 = sy | 0;
@@ -337,12 +342,12 @@ export function rotateArbitrary(src, angleDeg) {
   const cx = (w - 1) / 2, cy = (h - 1) / 2;
   const ncx = (nw - 1) / 2, ncy = (nh - 1) / 2;
   // Inverse mapping: destination (x,y) -> source (sx, sy), rotate CCW by a.
+  // Inverse mapping is affine in x, so step sx/sy incrementally per row.
   for (let y = 0; y < nh; y++) {
     const dy = y - ncy;
-    for (let x = 0; x < nw; x++) {
-      const dx = x - ncx;
-      const sx = dx * cos + dy * sin + cx;
-      const sy = -dx * sin + dy * cos + cy;
+    let sx = -ncx * cos + dy * sin + cx;
+    let sy = ncx * sin + dy * cos + cy;
+    for (let x = 0; x < nw; x++, sx += cos, sy -= sin) {
       if (sx < 0 || sy < 0 || sx > w - 1 || sy > h - 1) continue; // stays white
       const x0 = sx | 0, y0 = sy | 0;
       const x1 = x0 < w - 1 ? x0 + 1 : w - 1;
@@ -373,10 +378,9 @@ export function rotateInPlace(src, angleDeg) {
   const cx = (w - 1) / 2, cy = (h - 1) / 2;
   for (let y = 0; y < h; y++) {
     const dy = y - cy;
-    for (let x = 0; x < w; x++) {
-      const dx = x - cx;
-      const sx = dx * cos + dy * sin + cx;
-      const sy = -dx * sin + dy * cos + cy;
+    let sx = -cx * cos + dy * sin + cx;
+    let sy = cx * sin + dy * cos + cy;
+    for (let x = 0; x < w; x++, sx += cos, sy -= sin) {
       if (sx < 0 || sy < 0 || sx > w - 1 || sy > h - 1) continue; // stays white
       const x0 = sx | 0, y0 = sy | 0;
       const x1 = x0 < w - 1 ? x0 + 1 : w - 1;

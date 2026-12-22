@@ -14,7 +14,7 @@ import { repairQuad } from './crop-decision.js';
 
 export const MAX_SOURCE_SIDE = 4096; // stored original resolution cap (fits a 12 MP 4000×3000 still untouched)
 /** Long side used for the on-screen / stored page bitmap. */
-export const PROC_MAX_SIDE = 2600;
+export const PROC_MAX_SIDE = 3000;
 
 /* ------------------------------------------------------------------ caches */
 
