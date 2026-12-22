@@ -176,7 +176,7 @@ export class PdfBuilder {
       subject: info.subject || '',
       keywords: info.keywords || '',
       creator: info.creator || 'Document Scanner',
-      producer: info.producer || 'Document Scanner 1.0 (https://github.com/AI-ZH/Document-Scanner)',
+      producer: info.producer || 'Document Scanner (https://github.com/AI-ZH/Document-Scanner)',
       language: info.language || 'zh-CN',
       createdAt: info.createdAt || new Date(),
     };

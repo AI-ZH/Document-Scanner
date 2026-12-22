@@ -2,6 +2,52 @@
 
 All notable changes to **Document Scanner** are documented here.
 
+## v2.7.0 — 2026-12-22
+
+"Polish" release: inspect scans up close with preview zoom, remembered export options, and
+a handful of real bug fixes.
+
+### Added — zoom & pan the editor preview
+- The processed page in the editor can now be inspected up close: **double-tap**
+  (or double-click) zooms to **2.5×** around the tapped point, **two-finger pinch**
+  zooms continuously between 1× and 6×, one finger (or the mouse) drags to pan while
+  zoomed, and a **corner badge (`2.5× 复原 / Fit`)** snaps back to fit in one tap.
+  Ctrl+wheel / trackpad pinch zooms around the cursor on desktop.
+- Pan is clamped so the page never leaves the frame; pinch below 1× snaps back to fit;
+  the zoom resets automatically whenever the bitmap is rebuilt (filter, rotate, paper,
+  crop) so the preview never shows a stale transform.
+- `.preview-wrap` gets `touch-action: none` so the gesture zooms the page instead of the
+  browser viewport; text stays crisp because zoom is a CSS transform on the canvas.
+
+### Added — export options are remembered
+- OCR on/off, OCR language, page size (Fit / A4 / Letter), quality (Standard / High),
+  image format (JPG / PNG), image scope (all / current page) and image quality are saved
+  to local settings when a export starts and restored the next time the export sheet
+  opens (also across sessions). A single-page document no longer overwrites the
+  remembered multi-page scope.
+
+### Fixed
+- **Filmstrip thumbnails went stale.** Reprocessing (filter / rotate / paper / deskew)
+  rewrites `page.thumb`, but the `<img>` in `.thumbs-scroll` was painted once at mount
+  and never updated. `syncEditorControls()` now pushes the fresh thumbnail into the
+  strip, so the strip matches the page after every edit.
+- **PDF metadata said "Document Scanner 1.0".** Creator and Producer now carry the real
+  app version (`Document Scanner 2.7.0`). The version lives in one place,
+  `web/js/core/version.js`, imported by the UI and the exporter.
+- **Quick preview pass cleared the OCR cache marker.** `processStoredPage({store:false})`
+  resets `page.ocrLangs`; the quick 820 px pass now snapshots and restores it, so the
+  cached OCR text survives until the full-resolution pass legitimately invalidates it.
+- **Exporting during a reprocess could mix old and new page data.** The export now waits
+  for the background reprocess queue to settle before preparing pages.
+
+### Testing
+- New E2E checks: filmstrip thumbnail equals `page.thumb` after switching to B&W;
+  double-tap zooms to 2.5× and shows the badge; a drag pans the zoomed preview; the badge
+  returns to 1×; two-finger pinch zooms beyond 1×; export options are saved after
+  exporting and reflected when the sheet is reopened; changing to A4 + Standard and
+  exporting again yields an A4 MediaBox and metadata that contains the real version.
+- 55 unit tests, 97 E2E checks pass.
+
 ## v2.6.0 — 2026-12-21
 
 "Clearer controls" release: an unmistakable language switch, a header that no longer clips, and scroll cues on the editor rails.

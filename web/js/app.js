@@ -3,6 +3,7 @@
  * Routes: #/ (home) · #/scan (camera) · #/doc/<id> (editor) · #/doc/<id>/crop/<i>
  */
 import { t, setLang, getLang, resolveLang, filterName, filterDesc } from './core/i18n.js';
+import { APP_VERSION } from './core/version.js';
 import { store } from './core/store.js';
 import {
   uid, fmtBytes, formatDateTime, defaultDocTitle, sanitizeFilename, escapeHtml, decodeImage, nextFrame,
@@ -24,7 +25,6 @@ import { exportPdf, exportImages } from './export/exporter.js';
 
 /* ------------------------------------------------------------------ state */
 
-const APP_VERSION = '2.6.0';
 const LS_SETTINGS = 'ds.settings';
 const STAGE_TEXT = {
   warp: 'stageWarp', trim: 'stageTrim', enhance: 'stageEnhance',
@@ -34,7 +34,7 @@ const STAGE_TEXT = {
 
 const state = {
   view: 'home',
-  settings: { lang: 'auto', defaultFilter: 'auto', camAutoCrop: true, camAutoCapture: false },
+  settings: { lang: 'auto', defaultFilter: 'auto', camAutoCrop: true, camAutoCapture: false, export: null },
   docs: [],
   doc: null,
   pageIndex: 0,
@@ -71,6 +71,23 @@ function metaLine(page) {
   return page.paperSize ? `${paperName(page.paperSize)} · ${base}` : base;
 }
 
+/* Export options remembered between exports (and sessions). */
+const EXPORT_DEFAULTS = {
+  ocr: true, ocrLang: 'both', pageSize: 'fit', quality: 'high',
+  format: 'jpeg', scope: 'all', imgQuality: 'high',
+};
+function normalizeExportSettings(raw) {
+  const ex = { ...EXPORT_DEFAULTS, ...(raw && typeof raw === 'object' ? raw : {}) };
+  if (typeof ex.ocr !== 'boolean') ex.ocr = true;
+  if (!['both', 'en', 'zh'].includes(ex.ocrLang)) ex.ocrLang = 'both';
+  if (!['fit', 'a4', 'letter'].includes(ex.pageSize)) ex.pageSize = 'fit';
+  if (!['std', 'high'].includes(ex.quality)) ex.quality = 'high';
+  if (!['jpeg', 'png'].includes(ex.format)) ex.format = 'jpeg';
+  if (!['all', 'current'].includes(ex.scope)) ex.scope = 'all';
+  if (!['std', 'high'].includes(ex.imgQuality)) ex.imgQuality = 'high';
+  return ex;
+}
+
 function loadSettings() {
   try {
     const raw = localStorage.getItem(LS_SETTINGS);
@@ -83,6 +100,7 @@ function loadSettings() {
   if (!FILTERS.includes(state.settings.defaultFilter)) state.settings.defaultFilter = 'auto';
   if (typeof state.settings.camAutoCrop !== 'boolean') state.settings.camAutoCrop = true;
   if (typeof state.settings.camAutoCapture !== 'boolean') state.settings.camAutoCapture = false;
+  state.settings.export = normalizeExportSettings(state.settings.export);
 }
 function saveSettings() {
   try { localStorage.setItem(LS_SETTINGS, JSON.stringify(state.settings)); } catch { /* ignore */ }
@@ -508,8 +526,9 @@ function editorHtml(doc, idx) {
           <span class="crop-review-text"><b>${escapeHtml(t('editorCropReviewTitle'))}</b><small>${escapeHtml(cropReviewText)}</small></span>
           ${icon('chevronRight', 20)}
         </button>` : ''}
-        <div class="preview-wrap">
+        <div class="preview-wrap" title="${escapeHtml(t('zoomHint'))}">
           <canvas class="preview-img" role="img"></canvas>
+          <button class="zoom-badge" data-act="zoom-reset" type="button" hidden aria-label="${escapeHtml(t('zoomReset'))}"><span class="zoom-val"></span><span>${escapeHtml(t('zoomReset'))}</span></button>
           <div class="preview-progress" role="progressbar" aria-hidden="true"><i></i></div>
         </div>
         <div class="filter-strip" role="tablist">${filters}</div>
@@ -538,6 +557,7 @@ function editorHtml(doc, idx) {
 function drawRasterToPreview(raster) {
   const cv = document.querySelector('#app .preview-img');
   if (!cv || !raster) return;
+  if (previewZoomReset) previewZoomReset();
   const k = Math.min(1, 1600 / Math.max(raster.width, raster.height));
   const w = Math.max(1, Math.round(raster.width * k));
   const h = Math.max(1, Math.round(raster.height * k));
@@ -570,6 +590,173 @@ function drawPageThumb(cv, page) {
     ctx.drawImage(img, 0, 0);
   };
   img.src = page.thumb;
+}
+
+/* Preview zoom & pan: double-tap (or double-click) toggles 2.5× around the
+   tapped point, two fingers pinch continuously (1×–6×), one finger drags to
+   pan while zoomed, and the corner badge snaps back to fit. The preview is a
+   canvas with fixed pixel size, so a CSS transform keeps text crisp while the
+   user inspects whether small print / crop edges came out right. */
+let previewZoomReset = null;
+
+function wirePreviewZoom(root) {
+  const wrap = root.querySelector('.preview-wrap');
+  const cv = root.querySelector('.preview-img');
+  const badge = root.querySelector('.zoom-badge');
+  if (!wrap || !cv || !badge) return;
+  const MIN_S = 1, MAX_S = 6, DBL_S = 2.5;
+  const z = { s: 1, tx: 0, ty: 0, w0: 0, h0: 0 };   // scale, translate, layout size at 1×
+  const pts = new Map();
+  let mode = null;            // 'pan' | 'pinch' | null
+  let panStart = null;        // {x, y, tx, ty}
+  let pinchStart = null;      // {dist, s, mid:{x,y}, c0:{x,y}, tx, ty}
+  let moved = false, downTime = 0;
+  let lastTap = 0, lastTapX = 0, lastTapY = 0;
+
+  const clampS = (v) => Math.max(MIN_S, Math.min(MAX_S, v));
+  // Layout centre of the canvas in client coordinates (constant under transform).
+  const centre0 = () => {
+    const r = cv.getBoundingClientRect();
+    return { x: r.left + r.width / 2 - z.tx, y: r.top + r.height / 2 - z.ty };
+  };
+  const clampT = () => {
+    const maxTx = Math.max(0, (z.w0 * z.s - wrap.clientWidth) / 2);
+    const maxTy = Math.max(0, (z.h0 * z.s - wrap.clientHeight) / 2);
+    z.tx = Math.max(-maxTx, Math.min(maxTx, z.tx));
+    z.ty = Math.max(-maxTy, Math.min(maxTy, z.ty));
+  };
+  const apply = () => {
+    if (z.s < 1.02) { z.s = 1; z.tx = 0; z.ty = 0; }
+    if (z.s === 1) {
+      cv.style.transform = '';
+      wrap.classList.remove('is-zoomed');
+      badge.hidden = true;
+      return;
+    }
+    clampT();
+    cv.style.transform = `translate(${z.tx.toFixed(1)}px, ${z.ty.toFixed(1)}px) scale(${z.s.toFixed(3)})`;
+    wrap.classList.add('is-zoomed');
+    badge.hidden = false;
+    const val = badge.querySelector('.zoom-val');
+    if (val) val.textContent = `${z.s.toFixed(1)}×`;
+  };
+  const recordLayout = () => {
+    if (z.s !== 1) return;
+    const r = cv.getBoundingClientRect();
+    if (r.width > 0) { z.w0 = r.width; z.h0 = r.height; }
+  };
+  const reset = () => {
+    pts.clear(); mode = null; panStart = null; pinchStart = null; lastTap = 0;
+    z.s = 1; z.tx = 0; z.ty = 0;
+    if (!cv.isConnected) return;
+    cv.style.transform = '';
+    wrap.classList.remove('is-zoomed');
+    badge.hidden = true;
+    recordLayout();
+  };
+  const zoomAt = (clientX, clientY, s2) => {
+    recordLayout();
+    s2 = clampS(s2);
+    if (s2 <= 1.02) { z.s = 1; z.tx = 0; z.ty = 0; apply(); return; }
+    const c0 = centre0();
+    const k = s2 / z.s;
+    // Keep the content point under the tap fixed on screen.
+    z.tx = (clientX - c0.x) * (1 - k) + z.tx * k;
+    z.ty = (clientY - c0.y) * (1 - k) + z.ty * k;
+    z.s = s2;
+    apply();
+  };
+  const twoPts = () => [...pts.values()];
+  const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+  const mid = (a, b) => ({ x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 });
+
+  wrap.addEventListener('pointerdown', (e) => {
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    try { wrap.setPointerCapture(e.pointerId); } catch { /* synthetic events */ }
+    pts.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (pts.size === 1) {
+      mode = 'pan';
+      moved = false; downTime = performance.now();
+      panStart = { x: e.clientX, y: e.clientY, tx: z.tx, ty: z.ty };
+    } else if (pts.size === 2) {
+      recordLayout();
+      const [a, b] = twoPts();
+      mode = 'pinch';
+      moved = true;
+      pinchStart = { dist: Math.max(1, dist(a, b)), s: z.s, mid: mid(a, b), c0: centre0(), tx: z.tx, ty: z.ty };
+    }
+  });
+
+  wrap.addEventListener('pointermove', (e) => {
+    if (!pts.has(e.pointerId)) return;
+    pts.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (mode === 'pinch' && pts.size >= 2 && pinchStart) {
+      const [a, b] = twoPts();
+      const s2 = clampS(pinchStart.s * dist(a, b) / pinchStart.dist);
+      const m = mid(a, b);
+      const pc = {
+        x: (pinchStart.mid.x - pinchStart.c0.x - pinchStart.tx) / pinchStart.s,
+        y: (pinchStart.mid.y - pinchStart.c0.y - pinchStart.ty) / pinchStart.s,
+      };
+      z.s = s2;
+      z.tx = m.x - pinchStart.c0.x - pc.x * s2;
+      z.ty = m.y - pinchStart.c0.y - pc.y * s2;
+      apply();
+    } else if (mode === 'pan' && pts.size === 1 && panStart) {
+      const dx = e.clientX - panStart.x, dy = e.clientY - panStart.y;
+      if (Math.abs(dx) + Math.abs(dy) > 8) moved = true;
+      if (z.s > 1.02) { z.tx = panStart.tx + dx; z.ty = panStart.ty + dy; apply(); }
+    }
+  });
+
+  const onUp = (e) => {
+    if (!pts.has(e.pointerId)) return;
+    pts.delete(e.pointerId);
+    try { wrap.releasePointerCapture(e.pointerId); } catch { /* synthetic events */ }
+    if (pts.size === 1) {
+      // One finger lifted after a pinch: continue panning with the other one.
+      const [rem] = twoPts();
+      mode = 'pan'; moved = true;
+      panStart = { x: rem.x, y: rem.y, tx: z.tx, ty: z.ty };
+      return;
+    }
+    if (pts.size > 0) return;
+    const wasMode = mode;
+    mode = null; panStart = null; pinchStart = null;
+    if (wasMode === 'pinch') { moved = false; apply(); return; }
+    if (!moved && performance.now() - downTime < 400) {
+      const now = performance.now();
+      const tapX = e.clientX, tapY = e.clientY;
+      if (now - lastTap < 340 && Math.hypot(tapX - lastTapX, tapY - lastTapY) < 44) {
+        lastTap = 0;
+        if (z.s > 1.02) { z.s = 1; z.tx = 0; z.ty = 0; apply(); }
+        else zoomAt(tapX, tapY, DBL_S);
+        return;
+      }
+      lastTap = now; lastTapX = tapX; lastTapY = tapY;
+      return;
+    }
+    apply();
+  };
+  wrap.addEventListener('pointerup', onUp);
+  wrap.addEventListener('pointercancel', onUp);
+
+  // Desktop / trackpad: ctrl+wheel (or pinch gesture) zooms around the cursor.
+  wrap.addEventListener('wheel', (e) => {
+    if (!e.ctrlKey) return;
+    e.preventDefault();
+    zoomAt(e.clientX, e.clientY, z.s * Math.exp(-e.deltaY * 0.0015));
+  }, { passive: false });
+
+  // The badge is a button, not a surface to pan on.
+  ['pointerdown', 'pointermove', 'pointerup'].forEach((ev) => {
+    badge.addEventListener(ev, (e) => e.stopPropagation());
+  });
+  wrap.addEventListener('contextmenu', (e) => e.preventDefault());
+  cv.draggable = false;
+
+  previewZoomReset = reset;
+  recordLayout();
 }
 
 /**
@@ -609,6 +796,7 @@ function refreshEditor() {
   state.pageIndex = Math.max(0, Math.min(doc.pages.length - 1, state.pageIndex));
   appRoot().innerHTML = editorHtml(doc, state.pageIndex);
   wireEdgeFades(appRoot());
+  wirePreviewZoom(appRoot());
   setPreview(doc, doc.pages[state.pageIndex]);
 }
 
@@ -682,6 +870,15 @@ function syncEditorControls(page) {
     meta.hidden = !page.outW;
   }
 
+  // The filmstrip <img> is painted once at mount; reprocessing rewrites
+  // page.thumb, so push the fresh bitmap into the strip instead of leaving
+  // the stale thumbnail behind (filter / rotate / paper changes).
+  root.querySelectorAll('.thumbs-scroll .thumb[data-index]').forEach((el) => {
+    const p = state.doc.pages[Number(el.dataset.index)];
+    const img = el.querySelector('img');
+    if (p && img && p.thumb && img.getAttribute('src') !== p.thumb) img.src = p.thumb;
+  });
+
   // Chip labels / locked states change widths: refresh the scroll-edge fades.
   root.querySelectorAll('.filter-strip, .action-row, .thumbs-scroll').forEach((el) => { if (el._updFade) el._updFade(); });
 
@@ -737,7 +934,7 @@ async function runReprocessQueue() {
         // pixels), then the full-resolution render replaces it and is stored.
         const snap = {};
         for (const k of ['outW', 'outH', 'dpi', 'skew', 'textTrimmed', 'bilevel', 'cropped',
-          'cropSource', 'thumb', 'processedAt', 'bytes', '_type', 'paperSize']) snap[k] = job.page[k];
+          'cropSource', 'thumb', 'processedAt', 'bytes', '_type', 'paperSize', 'ocrLangs']) snap[k] = job.page[k];
         await processStoredPage(job.doc, job.page, { maxSide: 820, store: false, onRaster: paint });
         Object.assign(job.page, snap);
         if (reprocessQueue.has(key)) continue; // a newer tap landed: skip the slow pass
@@ -1030,6 +1227,9 @@ async function renderCropRoute(docId, index, seq = state.routeSeq) {
 /* ----------------------------------------------------------- export sheet */
 
 function exportSheetHtml(doc, base) {
+  const ex = state.settings.export || EXPORT_DEFAULTS;
+  const scope = doc.pages.length > 1 ? ex.scope : 'current';
+  const on = (cond) => (cond ? 'on' : '');
   return `
     <div id="exp-form">
       <div class="seg seg-lg" id="exp-tabs" role="tablist">
@@ -1039,53 +1239,53 @@ function exportSheetHtml(doc, base) {
       <div class="exp-pane" data-pane="pdf">
         <label class="switch-row">
           <span class="switch-text"><b>${escapeHtml(t('exportOcrToggle'))}</b><small>${escapeHtml(t('exportOcrSub'))}</small></span>
-          <input type="checkbox" class="switch" id="exp-ocr" checked>
+          <input type="checkbox" class="switch" id="exp-ocr" ${ex.ocr ? 'checked' : ''}>
         </label>
-        <div class="field" id="exp-ocr-lang-field">
+        <div class="field" id="exp-ocr-lang-field" ${ex.ocr ? '' : 'hidden'}>
           <label class="field-label" for="exp-ocr-lang">${escapeHtml(t('exportOcrLang'))}</label>
           <select class="select" id="exp-ocr-lang">
-            <option value="both">${escapeHtml(t('ocrLangBoth'))}</option>
-            <option value="en">${escapeHtml(t('ocrLangEn'))}</option>
-            <option value="zh">${escapeHtml(t('ocrLangZh'))}</option>
+            <option value="both" ${ex.ocrLang === 'both' ? 'selected' : ''}>${escapeHtml(t('ocrLangBoth'))}</option>
+            <option value="en" ${ex.ocrLang === 'en' ? 'selected' : ''}>${escapeHtml(t('ocrLangEn'))}</option>
+            <option value="zh" ${ex.ocrLang === 'zh' ? 'selected' : ''}>${escapeHtml(t('ocrLangZh'))}</option>
           </select>
         </div>
         <div class="field">
           <span class="field-label">${escapeHtml(t('exportPageSize'))}</span>
           <div class="seg seg-sm" id="exp-size">
-            <button class="seg-btn on" data-val="fit">${escapeHtml(t('sizeFit'))}</button>
-            <button class="seg-btn" data-val="a4">A4</button>
-            <button class="seg-btn" data-val="letter">Letter</button>
+            <button class="seg-btn ${on(ex.pageSize === 'fit')}" data-val="fit">${escapeHtml(t('sizeFit'))}</button>
+            <button class="seg-btn ${on(ex.pageSize === 'a4')}" data-val="a4">A4</button>
+            <button class="seg-btn ${on(ex.pageSize === 'letter')}" data-val="letter">Letter</button>
           </div>
         </div>
         <div class="field">
           <span class="field-label">${escapeHtml(t('exportQuality'))}</span>
           <div class="seg seg-sm" id="exp-quality">
-            <button class="seg-btn" data-val="std">${escapeHtml(t('qualityStd'))}</button>
-            <button class="seg-btn on" data-val="high">${escapeHtml(t('qualityHigh'))}</button>
+            <button class="seg-btn ${on(ex.quality === 'std')}" data-val="std">${escapeHtml(t('qualityStd'))}</button>
+            <button class="seg-btn ${on(ex.quality === 'high')}" data-val="high">${escapeHtml(t('qualityHigh'))}</button>
           </div>
         </div>
-        <p class="hint" id="exp-ocr-note">${escapeHtml(t('exportOcrNote'))}</p>
+        <p class="hint" id="exp-ocr-note" ${ex.ocr ? '' : 'hidden'}>${escapeHtml(t('exportOcrNote'))}</p>
       </div>
       <div class="exp-pane" data-pane="images" hidden>
         <div class="field">
           <span class="field-label">${escapeHtml(t('exportImageFormat'))}</span>
           <div class="seg seg-sm" id="exp-format">
-            <button class="seg-btn on" data-val="jpeg">JPG</button>
-            <button class="seg-btn" data-val="png">PNG</button>
+            <button class="seg-btn ${on(ex.format === 'jpeg')}" data-val="jpeg">JPG</button>
+            <button class="seg-btn ${on(ex.format === 'png')}" data-val="png">PNG</button>
           </div>
         </div>
         <div class="field">
           <span class="field-label">${escapeHtml(t('exportScope'))}</span>
           <div class="seg seg-sm" id="exp-scope">
-            <button class="seg-btn ${doc.pages.length > 1 ? 'on' : ''}" data-val="all">${escapeHtml(t('scopeAll'))}</button>
-            <button class="seg-btn ${doc.pages.length > 1 ? '' : 'on'}" data-val="current">${escapeHtml(t('scopeCurrent'))}</button>
+            <button class="seg-btn ${on(scope === 'all')}" data-val="all">${escapeHtml(t('scopeAll'))}</button>
+            <button class="seg-btn ${on(scope === 'current')}" data-val="current">${escapeHtml(t('scopeCurrent'))}</button>
           </div>
         </div>
         <div class="field">
           <span class="field-label">${escapeHtml(t('exportQuality'))}</span>
           <div class="seg seg-sm" id="exp-img-quality">
-            <button class="seg-btn" data-val="std">${escapeHtml(t('qualityStd'))}</button>
-            <button class="seg-btn on" data-val="high">${escapeHtml(t('qualityHigh'))}</button>
+            <button class="seg-btn ${on(ex.imgQuality === 'std')}" data-val="std">${escapeHtml(t('qualityStd'))}</button>
+            <button class="seg-btn ${on(ex.imgQuality === 'high')}" data-val="high">${escapeHtml(t('qualityHigh'))}</button>
           </div>
         </div>
       </div>
@@ -1166,7 +1366,21 @@ function openExportSheet() {
         $('#exp-progress').hidden = false;
         setBar(0);
         setTxt(t('exporting'));
+        // Remember the chosen options for the next export.
+        state.settings.export = normalizeExportSettings({
+          ocr: $('#exp-ocr').checked,
+          ocrLang: $('#exp-ocr-lang').value,
+          pageSize: segVal('exp-size'),
+          quality: segVal('exp-quality'),
+          format: segVal('exp-format'),
+          scope: doc.pages.length > 1 ? segVal('exp-scope') : ((state.settings.export && state.settings.export.scope) || 'all'),
+          imgQuality: segVal('exp-img-quality'),
+        });
+        saveSettings();
         try {
+          // Never build a PDF from a page that is still being re-rendered in
+          // the background: let the reprocess queue settle first.
+          while (reprocessRunning) await new Promise((r) => setTimeout(r, 100));
           const all = doc.pages.map((_, i) => i);
           let res;
           if (tab === 'pdf') {
@@ -1436,6 +1650,7 @@ async function onAppClick(e) {
     const page = doc.pages[state.pageIndex];
     if (act === 'editor-back') { state.doc = null; goHome(); return; }
     if (act === 'editor-export') { if (state.busy) return; openExportSheet(); return; }
+    if (act === 'zoom-reset') { if (previewZoomReset) previewZoomReset(); return; }
     if (act === 'editor-rename') {
       const v = await promptDialog({ title: t('rename'), value: doc.title || '', placeholder: t('editorTitleDefault'), confirmLabel: t('save') });
       if (v && v !== doc.title) {

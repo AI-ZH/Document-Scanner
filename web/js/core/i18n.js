@@ -70,6 +70,8 @@ const STRINGS = {
   editorPages: ['第 {i} / {n} 页', 'Page {i} of {n}'],
   editorAdjust: ['调整', 'Adjust'],
   editorRotate: ['旋转', 'Rotate'],
+  zoomReset: ['复原', 'Fit'],
+  zoomHint: ['双击或双指放大查看', 'Double-tap or pinch to zoom'],
   editorDeletePage: ['删页', 'Remove'],
   editorDeskew: ['自动纠偏', 'Auto-straighten'],
   editorBorder: ['黑边处理', 'Edge cleanup'],

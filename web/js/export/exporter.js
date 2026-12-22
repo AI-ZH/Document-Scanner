@@ -7,6 +7,7 @@ import { buildZip } from './zip.js';
 import { recognize } from './ocr.js';
 import { store } from '../core/store.js';
 import { decodeImage, sanitizeFilename } from '../core/util.js';
+import { APP_VERSION } from '../core/version.js';
 
 export const PAGE_SIZES = { fit: null, a4: A4, letter: { width: 612, height: 792 } };
 export const OCR_LANGS = { both: 'chi_sim+eng', en: 'eng', zh: 'chi_sim' };
@@ -107,7 +108,8 @@ export async function exportPdf({ doc, pageIndices, options, onProgress }) {
     author: '',
     subject: options.ocr ? 'Searchable scanned document (OCR text layer)' : 'Scanned document',
     keywords: 'scanned, document, ' + (options.ocr ? 'OCR, searchable PDF' : 'PDF'),
-    creator: 'Document Scanner 1.0',
+    creator: `Document Scanner ${APP_VERSION}`,
+    producer: `Document Scanner ${APP_VERSION} (https://github.com/AI-ZH/Document-Scanner)`,
     language: options.ocr && options.ocrLang !== 'en' ? 'zh-CN' : 'en',
   });
   let ocrPages = 0;

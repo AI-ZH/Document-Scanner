@@ -159,7 +159,7 @@ def main():
         page.goto(base, wait_until="load")
         page.wait_for_selector(".view-home h1", timeout=15000)
         check(page.inner_text("h1").strip() == "Document Scanner", "home renders in English")
-        check(page.evaluate("() => window.__ds.version") == "2.6.0", "app version is 2.6.0")
+        check(page.evaluate("() => window.__ds.version") == "2.7.0", "app version is 2.7.0")
         page.wait_for_timeout(500)
         ls = page.evaluate("""() => { const b = document.querySelector('.lang-switch'); if (!b) return null;
             const r = b.getBoundingClientRect(); const sub = document.querySelector('.brand-text p');
@@ -300,8 +300,51 @@ def main():
         print("  bw:", a)
         check(a["f"] == "bw" and a["bilevel"] is True, "bw filter is bilevel")
         check(page.locator(".meta-tag").count() == 0, "no archival badge in the meta row")
+        th = page.evaluate("""() => { const p = window.__ds.state.doc.pages[0];
+            const img = document.querySelector('.thumbs-scroll .thumb[data-index="0"] img');
+            return { same: !!img && img.getAttribute("src") === p.thumb, n: (p.thumb || "").length }; }""")
+        print("  filmstrip thumbnail:", th)
+        check(th["same"] is True and th["n"] > 1000, "filmstrip thumbnail follows the reprocessed B&W page")
         page.wait_for_timeout(250)
         shot(page, "bw.png")
+
+        print("3b. Preview zoom: double-tap, drag-pan, badge reset")
+        box = page.evaluate("() => { const r = document.querySelector('.preview-img').getBoundingClientRect(); return {x: r.left + r.width / 2, y: r.top + r.height / 2}; }")
+        page.touchscreen.tap(box["x"], box["y"])
+        page.wait_for_timeout(70)
+        page.touchscreen.tap(box["x"], box["y"])
+        page.wait_for_timeout(280)
+        zt = page.evaluate("""() => { const cv = document.querySelector('.preview-img'); const b = document.querySelector('.zoom-badge');
+            return {tf: cv.style.transform, hidden: b.hidden, badge: b.innerText.replace(/\\s+/g, " ").trim(),
+                    zoomed: document.querySelector('.preview-wrap').classList.contains('is-zoomed')}; }""")
+        print("  double-tap:", zt)
+        check("scale(2.5" in zt["tf"] and zt["hidden"] is False and zt["zoomed"] is True, "double-tap zooms the preview to 2.5x")
+        check("2.5×" in zt["badge"], "zoom badge shows the current zoom level")
+        shot(page, "zoom.png")
+        page.evaluate("""() => { const w = document.querySelector('.preview-wrap');
+            const o = {bubbles: true, pointerId: 11, pointerType: 'touch', isPrimary: true, clientX: 200, clientY: 400};
+            w.dispatchEvent(new PointerEvent('pointerdown', o));
+            w.dispatchEvent(new PointerEvent('pointermove', {...o, clientX: 150, clientY: 370}));
+            w.dispatchEvent(new PointerEvent('pointerup', {...o, clientX: 150, clientY: 370})); }""")
+        page.wait_for_timeout(150)
+        pan = page.evaluate("() => document.querySelector('.preview-img').style.transform")
+        print("  after pan:", pan)
+        check("translate(-50px, -30px)" in pan, "dragging pans the zoomed preview")
+        page.tap(".zoom-badge")
+        page.wait_for_timeout(220)
+        zr = page.evaluate("() => ({tf: document.querySelector('.preview-img').style.transform, hidden: document.querySelector('.zoom-badge').hidden})")
+        check(zr["tf"] == "" and zr["hidden"] is True, "the fit badge returns the preview to 1x")
+        page.evaluate("""() => { const w = document.querySelector('.preview-wrap'); const mk = (t, id, x, y) => new PointerEvent(t, {bubbles: true, pointerId: id, pointerType: 'touch', isPrimary: id === 21, clientX: x, clientY: y});
+            w.dispatchEvent(mk('pointerdown', 21, 180, 420)); w.dispatchEvent(mk('pointerdown', 22, 220, 420));
+            for (let k = 1; k <= 6; k++) { w.dispatchEvent(mk('pointermove', 21, 180 - k * 15, 420)); w.dispatchEvent(mk('pointermove', 22, 220 + k * 15, 420)); }
+            w.dispatchEvent(mk('pointerup', 22, 310, 420)); w.dispatchEvent(mk('pointerup', 21, 90, 420)); }""")
+        page.wait_for_timeout(220)
+        zp = page.evaluate("() => ({tf: document.querySelector('.preview-img').style.transform, hidden: document.querySelector('.zoom-badge').hidden, badge: document.querySelector('.zoom-badge').innerText})")
+        print("  pinch:", zp)
+        check("scale(" in zp["tf"] and zp["hidden"] is False and "1.0×" not in zp["badge"], "two-finger pinch zooms beyond 1x")
+        page.tap(".zoom-badge")
+        page.wait_for_timeout(200)
+        check(page.evaluate("() => document.querySelector('.preview-img').style.transform") == "", "badge resets after a pinch too")
 
         print("4. Back to Auto, select page 2")
         prev = page.evaluate("() => window.__ds.state.doc.pages[0].processedAt")
@@ -391,6 +434,44 @@ def main():
         check(len(names) == 2 and all(n.endswith(".jpg") for n in names), "ZIP contains 2 JPG files")
         check(all(zf.getinfo(n).file_size > 20000 for n in names), "ZIP images have real content")
         check(zf.testzip() is None, "ZIP CRC valid")
+
+        print("7b. Export preferences remembered")
+        prefs = page.evaluate("() => window.__ds.state.settings.export")
+        print("  saved export prefs:", prefs)
+        check(prefs and prefs.get("format") == "jpeg" and prefs.get("scope") == "all" and prefs.get("imgQuality") == "high"
+              and prefs.get("ocr") is True and prefs.get("quality") == "high" and prefs.get("pageSize") == "fit" and prefs.get("ocrLang") == "both",
+              "export options are remembered after exporting")
+        page.click("#exp-again")
+        page.click('#exp-tabs .seg-btn[data-val="images"]')
+        page.wait_for_timeout(150)
+        img_on = page.evaluate("""() => ({fmt: document.querySelector('#exp-format .seg-btn.on')?.dataset.val,
+            scope: document.querySelector('#exp-scope .seg-btn.on')?.dataset.val,
+            q: document.querySelector('#exp-img-quality .seg-btn.on')?.dataset.val})""")
+        check(img_on == {"fmt": "jpeg", "scope": "all", "q": "high"}, "image export pane reopens with the remembered choices")
+        page.click('#exp-tabs .seg-btn[data-val="pdf"]')
+        page.wait_for_timeout(150)
+        pdf_on = page.evaluate("""() => ({ocr: document.querySelector('#exp-ocr').checked, lang: document.querySelector('#exp-ocr-lang').value,
+            size: document.querySelector('#exp-size .seg-btn.on')?.dataset.val, q: document.querySelector('#exp-quality .seg-btn.on')?.dataset.val})""")
+        check(pdf_on == {"ocr": True, "lang": "both", "size": "fit", "q": "high"}, "PDF pane reopens with the remembered choices")
+        # change the remembered prefs: A4 + standard quality, export again (OCR is cached from step 6)
+        page.click('#exp-size .seg-btn[data-val="a4"]')
+        page.click('#exp-quality .seg-btn[data-val="std"]')
+        page.fill("#exp-name", "e2e-prefs")
+        prev_ts = page.evaluate("() => Date.now()")
+        page.click("#exp-go")
+        page.wait_for_selector("#exp-result:not([hidden])", timeout=300000)
+        prefs2 = page.evaluate("() => window.__ds.state.settings.export")
+        check(prefs2.get("pageSize") == "a4" and prefs2.get("quality") == "std", "changed export options are saved on the next export")
+        prefs_pdf = os.path.join(OUT, "e2e-prefs.pdf")
+        blob_to_file(page, prefs_pdf)
+        from pypdf import PdfReader
+        mb = PdfReader(prefs_pdf).pages[0].mediabox
+        print("  prefs pdf mediabox:", float(mb.width), float(mb.height), "| producer:", PdfReader(prefs_pdf).metadata.producer)
+        check(abs(float(mb.width) - 595.28) < 1.5 and abs(float(mb.height) - 841.89) < 1.5, "remembered A4 option drives the exported PDF page size")
+        meta_txt = (PdfReader(prefs_pdf).metadata.producer or "") + " | " + (PdfReader(prefs_pdf).metadata.creator or "")
+        check("2.7.0" in meta_txt, f"PDF metadata carries the real app version ({meta_txt})")
+        # restore defaults for the rest of the run
+        page.evaluate("() => { window.__ds.state.settings.export = null; }")
         page.click(".sheet-close")
         page.wait_for_timeout(350)
 
