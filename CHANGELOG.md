@@ -10,8 +10,8 @@ Merged release combining the planned **v2.8.1** reliability/performance fixes wi
 ### Fixed
 - **Garbled OCR on small/low-DPI pages.** `blobToCanvas` decoded the raw page size (e.g.
   527×554 px, ~47 DPI) straight into Tesseract, producing broken recognition and corrupted
-  double-layer PDFs. OCR now targets a larger temporary canvas (`ocrTargetSize`: short side
-  ≥1300 px Standard / ≥1600 px High, ≤4× upscale, `createImageBitmap` scaled decode) without
+  double-layer PDFs. OCR now targets a larger temporary canvas (`ocrTargetSize`: long side
+  raised to ≥1300 px Standard / ≥1600 px High, ≤4× upscale, `createImageBitmap` scaled decode) without
   enlarging the embedded page image. Because `recognize()` stores word boxes normalised by
   the OCR canvas size, PDF text-layer alignment is unchanged — verified on the 527 px page
   (`verify_pdf.py --align`: searchable "QUARTERLY / ARCHIVE", `center_hit` ≥ 0.6).
