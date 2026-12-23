@@ -2,7 +2,7 @@
  * Tiny i18n helper — Chinese (zh) / English (en), switchable at runtime.
  * Language preference is stored in localStorage ("ds.lang": "zh" | "en" | "auto").
  */
-const STRINGS = {
+export const STRINGS = {
   // App / general
   appName: ['Document Scanner', 'Document Scanner'],
   tagline: ['本地处理 · 离线 · 双层 PDF', 'On-device · searchable PDF'],

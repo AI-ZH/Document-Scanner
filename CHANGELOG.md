@@ -2,6 +2,22 @@
 
 All notable changes to **Document Scanner** are documented here.
 
+## v2.9.1 — 2026-12-23
+
+Patch release: multi-select toolbar label fix + i18n regression guard. Android `versionCode` 18.
+Unit tests: 68 (was 65); E2E checks: 124 (was 123).
+
+### Fixed
+- **"Move later" button in the multi-select toolbar showed the raw key `moveLater`.**
+  `app.js` asked for `t('moveLater')` while the dictionary defined the key as `moveLate`;
+  the lookup miss fell back to returning the key string itself. The button now uses the
+  existing `moveLate` entry and reads **后移 / Later**.
+- **Regression guard**: new `tests/i18n.test.mjs` statically scans every literal `t('key')`
+  call across `web/js/**` (including ternary keys and `CAM_FILTER_KEYS`) and fails the build
+  if any key is missing from `STRINGS` or lacks non-empty zh/en text; a dedicated test pins
+  the `moveLate` label in both languages. The E2E suite now also asserts the rendered
+  multi-select toolbar contains no raw i18n key names.
+
 ## v2.9.0 — 2026-12-23
 
 Merged release combining the planned **v2.8.1** reliability/performance fixes with the

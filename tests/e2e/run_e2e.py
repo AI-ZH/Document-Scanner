@@ -160,7 +160,7 @@ def main():
         page.goto(base, wait_until="load")
         page.wait_for_selector(".view-home h1", timeout=15000)
         check(page.inner_text("h1").strip() == "Document Scanner", "home renders in English")
-        check(page.evaluate("() => window.__ds.version") == "2.9.0", "app version is 2.9.0")
+        check(page.evaluate("() => window.__ds.version") == "2.9.1", "app version is 2.9.1")
         page.wait_for_timeout(500)
         ls = page.evaluate("""() => { const b = document.querySelector('.lang-switch'); if (!b) return null;
             const r = b.getBoundingClientRect(); const sub = document.querySelector('.brand-text p');
@@ -470,7 +470,7 @@ def main():
         print("  prefs pdf mediabox:", float(mb.width), float(mb.height), "| producer:", PdfReader(prefs_pdf).metadata.producer)
         check(abs(float(mb.width) - 595.28) < 1.5 and abs(float(mb.height) - 841.89) < 1.5, "remembered A4 option drives the exported PDF page size")
         meta_txt = (PdfReader(prefs_pdf).metadata.producer or "") + " | " + (PdfReader(prefs_pdf).metadata.creator or "")
-        check("2.9.0" in meta_txt, f"PDF metadata carries the real app version ({meta_txt})")
+        check("2.9.1" in meta_txt, f"PDF metadata carries the real app version ({meta_txt})")
         # restore defaults for the rest of the run
         page.evaluate("() => { window.__ds.state.settings.export = null; }")
         page.click(".sheet-close")
@@ -745,6 +745,10 @@ def main():
         orig_order = page.evaluate("() => window.__ds.state.doc.pages.map(p => p.id)")
         page.click('[data-act="editor-select-mode"]')
         page.wait_for_selector(".select-bar")
+        sel_txt = " ".join(page.locator(".select-bar .sel-btn").all_inner_texts())
+        raw_keys = [k for k in ("moveEarly", "moveLate", "moveLater", "moveToDoc", "selectedCount", "selectAll", "exitSelect") if k in sel_txt]
+        print("  select toolbar:", " ".join(sel_txt.split()))
+        check(not raw_keys, f"multi-select toolbar labels are all translated (no raw keys: {raw_keys})")
         page.locator('.thumb[data-index="0"]').click()
         page.locator('.thumb[data-index="2"]').click()
         sel_n = page.evaluate("() => window.__ds.state.selected.size")

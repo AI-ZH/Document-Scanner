@@ -619,7 +619,7 @@ function editorHtml(doc, idx) {
         <div class="select-bar">
           <button class="sel-btn sel-count" data-act="editor-select-all" type="button">${icon('checkCircle', 14)}<span class="sel-count-txt">${escapeHtml(state.selected.size ? t('selectedCount', { n: state.selected.size }) : t('selectAll'))}</span></button>
           <button class="sel-btn" data-act="editor-move-early" type="button" ${state.selected.size ? '' : 'disabled'}>${escapeHtml(t('moveEarly'))}</button>
-          <button class="sel-btn" data-act="editor-move-late" type="button" ${state.selected.size ? '' : 'disabled'}>${escapeHtml(t('moveLater'))}</button>
+          <button class="sel-btn" data-act="editor-move-late" type="button" ${state.selected.size ? '' : 'disabled'}>${escapeHtml(t('moveLate'))}</button>
           <button class="sel-btn" data-act="editor-move-doc" type="button" ${state.selected.size ? '' : 'disabled'}>${escapeHtml(t('moveToDoc'))}</button>
           <button class="sel-btn danger" data-act="editor-delete-selected" type="button" ${state.selected.size ? '' : 'disabled'} aria-label="${escapeHtml(t('delete'))}">${icon('trash', 15)}</button>
           <button class="sel-btn on" data-act="editor-select-mode" type="button">${escapeHtml(t('exitSelect'))}</button>
