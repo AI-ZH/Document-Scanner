@@ -131,6 +131,9 @@ const STRINGS = {
   // Crop editor
   cropTitle: ['调整边缘', 'Adjust edges'],
   cropAuto: ['自动识别', 'Auto detect'],
+  cropRatio: ['比例', 'Ratio'],
+  cropRatioFree: ['自由', 'Free'],
+  cropRatioHint: ['已锁定比例，拖动角点等比缩放', 'Ratio locked: drag corners to scale'],
   cropReset: ['全图', 'Reset'],
   cropApply: ['应用', 'Apply'],
   cropRotate: ['旋转', 'Rotate'],

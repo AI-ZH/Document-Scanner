@@ -5,7 +5,7 @@ All notable changes to **Document Scanner** are documented here.
 ## v2.9.0 — 2026-12-23
 
 Merged release combining the planned **v2.8.1** reliability/performance fixes with the
-**v2.9.0** experience batch. Android `versionCode` 17. Unit tests: 65 (was 56); E2E checks: 122 (was 98).
+**v2.9.0** experience batch. Android `versionCode` 17. Unit tests: 65 (was 56); E2E checks: 123 (was 98).
 
 ### Fixed
 - **Garbled OCR on small/low-DPI pages.** `blobToCanvas` decoded the raw page size (e.g.

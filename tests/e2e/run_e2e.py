@@ -848,6 +848,9 @@ def main():
         page.wait_for_selector(".view-crop .crop-canvas", timeout=15000)
         srcw_crop = page.evaluate("() => window.__ds.state.crop.srcW")
         check(srcw_crop <= 1800, f"crop editor canvas is capped at 1800 px for low memory ({srcw_crop} px)")
+        ratio_row_txt = page.locator('.crop-ratio-row').inner_text()
+        crop_hint_txt = page.evaluate("() => { const h = document.querySelector('.view-crop .hint, .crop-hint, [class*=hint]'); return h ? h.textContent : ''; }")
+        check('cropRatio' not in ratio_row_txt and ('自由' in ratio_row_txt or 'Free' in ratio_row_txt), f"crop ratio row uses translated labels ({ratio_row_txt.replace(chr(10), ' ')})")
         page.click('.ratio-chip[data-ratio="square"]')
         page.wait_for_timeout(120)
         r_sq = page.evaluate("""() => { const q = window.__ds.state.crop.corners;

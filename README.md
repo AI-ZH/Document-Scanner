@@ -153,7 +153,7 @@ Gradle copies `web/` into `android/app/src/main/assets/www` automatically before
 
 ## Testing
 
-65 Node unit tests and 122 Playwright E2E checks (all passing for v2.9.0).
+65 Node unit tests and 123 Playwright E2E checks (all passing for v2.9.0).
 
 ```bash
 npm test                           # 65 Node unit tests: CV pipeline, quad trust guard, paper matching/grid, camera-device ranking, zoom stops/slider, PDF writer + text alignment, ZIP
