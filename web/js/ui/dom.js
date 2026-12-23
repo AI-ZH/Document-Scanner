@@ -9,8 +9,35 @@ export function toast(msg, { duration = 2400 } = {}) {
   if (!root) return;
   root.innerHTML = `<div class="toast">${escapeHtml(msg)}</div>`;
   root.classList.add('show');
+  root.classList.remove('actionable');
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => root.classList.remove('show'), duration);
+}
+
+/**
+ * Toast with a tappable action button (e.g. "Undo"). Hides any previous toast,
+ * but `onAction` lifetime is managed by the caller. Returns a dismiss fn.
+ */
+export function toastAction(msg, actionLabel, onAction, { duration = 6500 } = {}) {
+  const root = document.getElementById('toast-root');
+  if (!root) return () => {};
+  clearTimeout(toastTimer);
+  root.innerHTML = `<div class="toast toast-with-act"><span class="toast-msg">${escapeHtml(msg)}</span><button type="button" class="toast-act-btn">${escapeHtml(actionLabel)}</button></div>`;
+  root.classList.add('show', 'actionable');
+  let closed = false;
+  const dismiss = () => {
+    if (closed) return;
+    closed = true;
+    root.classList.remove('show', 'actionable');
+  };
+  toastTimer = setTimeout(dismiss, duration);
+  root.querySelector('.toast-act-btn').addEventListener('click', (e) => {
+    e.stopPropagation();
+    clearTimeout(toastTimer);
+    dismiss();
+    try { onAction && onAction(); } catch (err) { console.warn('[toastAction]', err); }
+  });
+  return dismiss;
 }
 
 /** Bottom sheet. Returns { el, close }. */

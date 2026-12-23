@@ -26,6 +26,7 @@ export class CropEditor {
     this.srcW = opts.sourceCanvas.width;
     this.srcH = opts.sourceCanvas.height;
     this.corners = orderCorners(opts.corners && opts.corners.length === 4 ? opts.corners : fullQuad(this.srcW, this.srcH));
+    this.ratioMode = opts.ratio || 'free'; // 'free' | 'a4' | 'square'
     this.autoDetected = !!opts.autoDetected;
     this.active = -1;
     this.busy = false;
@@ -51,8 +52,16 @@ export class CropEditor {
           <canvas class="crop-loupe" hidden></canvas>
         </div>
         <div class="crop-bottom">
-          <button class="btn btn-secondary crop-auto">${icon('sparkles', 18)}<span>${escapeHtml(t('cropAuto'))}</span></button>
-          <button class="btn btn-secondary crop-reset">${icon('crop', 18)}<span>${escapeHtml(t('cropReset'))}</span></button>
+          <div class="crop-ratio-row" role="group" aria-label="${escapeHtml(t('cropRatio'))}">
+            <span class="crop-ratio-label">${escapeHtml(t('cropRatio'))}</span>
+            <button type="button" class="ratio-chip ${this.ratioMode === 'free' ? 'on' : ''}" data-ratio="free">${escapeHtml(t('cropRatioFree'))}</button>
+            <button type="button" class="ratio-chip ${this.ratioMode === 'a4' ? 'on' : ''}" data-ratio="a4">A4</button>
+            <button type="button" class="ratio-chip ${this.ratioMode === 'square' ? 'on' : ''}" data-ratio="square">1:1</button>
+          </div>
+          <div class="crop-btns-row">
+            <button class="btn btn-secondary crop-auto">${icon('sparkles', 18)}<span>${escapeHtml(t('cropAuto'))}</span></button>
+            <button class="btn btn-secondary crop-reset">${icon('crop', 18)}<span>${escapeHtml(t('cropReset'))}</span></button>
+          </div>
         </div>
         <div class="crop-busy" hidden><span class="spinner"></span><span>${escapeHtml(t('loading'))}</span></div>
       </section>`;
@@ -61,6 +70,7 @@ export class CropEditor {
       canvas: q('.crop-canvas'), loupe: q('.crop-loupe'), stage: q('.crop-stage'),
       cancel: q('.crop-cancel'), apply: q('.crop-apply'), auto: q('.crop-auto'),
       reset: q('.crop-reset'), busy: q('.crop-busy'), hint: q('.crop-hint'),
+      ratioRow: q('.crop-ratio-row'),
     };
     this.ctx = this.el.canvas.getContext('2d');
     this.loupeCtx = this.el.loupe.getContext('2d');
@@ -107,10 +117,16 @@ export class CropEditor {
     this.el.apply.addEventListener('click', () => this._apply());
     this.el.reset.addEventListener('click', () => {
       this.corners = fullQuad(this.srcW, this.srcH);
+      if (this.ratioMode !== 'free') { this._setRatioMode(this.ratioMode); return; }
       this.el.hint.textContent = t('cropHint');
       this._redraw();
     });
     this.el.auto.addEventListener('click', () => this._autoDetect());
+    this.el.ratioRow.addEventListener('click', (e) => {
+      const b = e.target.closest('.ratio-chip');
+      if (!b || this.busy) return;
+      this._setRatioMode(b.dataset.ratio || 'free');
+    });
     this._onResize = () => { this._resize(); this._redraw(); };
     window.addEventListener('resize', this._onResize);
   }
@@ -141,11 +157,79 @@ export class CropEditor {
     lc.style.height = `${LOUPE_SIZE}px`;
   }
 
+  _targetRatio() {
+    if (this.ratioMode === 'square') return 1;
+    if (this.ratioMode === 'a4') {
+      const w = dist(this.corners[0], this.corners[1]) + dist(this.corners[3], this.corners[2]);
+      const h = dist(this.corners[0], this.corners[3]) + dist(this.corners[1], this.corners[2]);
+      return w >= h ? 297 / 210 : 210 / 297;
+    }
+    return 0;
+  }
+
+  _setRatioMode(mode) {
+    this.ratioMode = ['free', 'a4', 'square'].includes(mode) ? mode : 'free';
+    this.el.ratioRow.querySelectorAll('.ratio-chip').forEach((b) => b.classList.toggle('on', b.dataset.ratio === this.ratioMode));
+    if (this.ratioMode !== 'free') {
+      const r = this._targetRatio();
+      // Preserve quad orientation and approximate area, center a rectangle of
+      // exact aspect ratio and fit it inside the photo frame.
+      const q = this.corners;
+      const cx = (q[0].x + q[1].x + q[2].x + q[3].x) / 4;
+      const cy = (q[0].y + q[1].y + q[2].y + q[3].y) / 4;
+      const theta = Math.atan2(q[1].y - q[0].y, q[1].x - q[0].x);
+      let area = 0;
+      for (let i = 0; i < 4; i++) {
+        const a = q[i], b = q[(i + 1) % 4];
+        area += a.x * b.y - b.x * a.y;
+      }
+      area = Math.abs(area) / 2;
+      let w = Math.sqrt(Math.max(area, 400) * r), h = w / r;
+      const cos = Math.abs(Math.cos(theta)), sin = Math.abs(Math.sin(theta));
+      const extX = w * cos + h * sin, extY = w * sin + h * cos;
+      const shrink = Math.min(1, (this.srcW - 8) / extX, (this.srcH - 8) / extY);
+      w *= shrink; h *= shrink;
+      const ex = w * cos + h * sin, ey = w * sin + h * cos;
+      const ccx = clamp(cx, ex / 2 + 4, this.srcW - ex / 2 - 4);
+      const ccy = clamp(cy, ey / 2 + 4, this.srcH - ey / 2 - 4);
+      const ux = Math.cos(theta), uy = Math.sin(theta), vx = -uy, vy = ux;
+      this.corners = orderCorners([
+        { x: ccx - ux * w / 2 - vx * h / 2, y: ccy - uy * w / 2 - vy * h / 2 },
+        { x: ccx + ux * w / 2 - vx * h / 2, y: ccy + uy * w / 2 - vy * h / 2 },
+        { x: ccx + ux * w / 2 + vx * h / 2, y: ccy + uy * w / 2 + vy * h / 2 },
+        { x: ccx - ux * w / 2 + vx * h / 2, y: ccy - uy * w / 2 + vy * h / 2 },
+      ]);
+      this.autoDetected = false;
+      this.el.hint.textContent = t('cropRatioHint');
+    }
+    this._redraw();
+  }
+
   _moveTo(p) {
     const s = this.fit.scale;
     const ix = clamp((p.x - this.fit.ox) / s, 0, this.srcW - 1);
     const iy = clamp((p.y - this.fit.oy) / s, 0, this.srcH - 1);
-    this.corners[this.active] = { x: ix, y: iy };
+    if (this.ratioMode !== 'free') {
+      // Uniformly scale the quad about its centroid so the locked aspect ratio
+      // is preserved on every corner drag.
+      const q = this.corners;
+      const cx = (q[0].x + q[1].x + q[2].x + q[3].x) / 4;
+      const cy = (q[0].y + q[1].y + q[2].y + q[3].y) / 4;
+      const a = q[this.active];
+      const d0 = Math.hypot(a.x - cx, a.y - cy) || 1;
+      const d1 = Math.hypot(ix - cx, iy - cy);
+      let k = clamp(d1 / d0, 0.15, 5);
+      for (const pt of q) {
+        const ox = pt.x - cx, oy = pt.y - cy;
+        if (ox > 0.01) k = Math.min(k, (this.srcW - 2 - cx) / ox);
+        if (ox < -0.01) k = Math.min(k, (2 - cx) / ox);
+        if (oy > 0.01) k = Math.min(k, (this.srcH - 2 - cy) / oy);
+        if (oy < -0.01) k = Math.min(k, (2 - cy) / oy);
+      }
+      this.corners = q.map((pt) => ({ x: cx + (pt.x - cx) * k, y: cy + (pt.y - cy) * k }));
+    } else {
+      this.corners[this.active] = { x: ix, y: iy };
+    }
     this._redraw();
     this._drawLoupe(p.cssX, p.cssY);
   }
@@ -313,6 +397,7 @@ export class CropEditor {
         this.corners = orderCorners(det.quad.map((p) => ({ x: (p.x * this.srcW) / cw, y: (p.y * this.srcH) / ch })));
         this.autoDetected = true;
         this.el.hint.textContent = t('editorDetectedCorners');
+        if (this.ratioMode !== 'free') this._setRatioMode(this.ratioMode);
       } else {
         this.el.hint.textContent = t('editorNoDetect');
       }
@@ -323,6 +408,8 @@ export class CropEditor {
     }
   }
 }
+
+function dist(a, b) { return Math.hypot(a.x - b.x, a.y - b.y); }
 
 function lerp(a, b, k) {
   return { x: a.x + (b.x - a.x) * k, y: a.y + (b.y - a.y) * k };

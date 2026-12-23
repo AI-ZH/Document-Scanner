@@ -95,6 +95,11 @@ export async function recognize(canvas, langs, opts = {}) {
   return { text: (data.text || '').replace(/\r/g, '').trim(), words };
 }
 
+/** Warm up (and optionally language-switch) the OCR worker in the background. */
+export function prewarmOcr(langs = 'chi_sim+eng') {
+  return ensureWorker(langs, null).then(() => true, () => false);
+}
+
 export async function terminateOcr() {
   if (worker) {
     try { await worker.terminate(); } catch { /* ignore */ }

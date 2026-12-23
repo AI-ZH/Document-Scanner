@@ -291,44 +291,41 @@ export function unsharpMask(raster, amount = 0.5, threshold = 2) {
 }
 
 /**
- * Scanner sharpening: a fine 3×3 unsharp (stroke crispness) followed by a
- * wider-radius unsharp (local contrast — ink pops off the paper). Both stages
- * act on luminance only so colour stays untouched.
+ * Two-band (DoG-style) scanner sharpening in one pass over the RGB buffer.
+ *   high band = L - blur(L)          (fine glyph strokes)
+ *   mid  band = blur(L) - blur2(L)   (stroke bodies vs paper shading)
+ * Band-limiting the wide band avoids halo amplification from running unsharp
+ * twice on the whole tone curve. `blur3Gray` reuses a shared scratch buffer,
+ * and only three gray planes are allocated per pass instead of five.
  */
 export function sharpenScan(raster, opts = {}) {
   const fine = opts.fine ?? 0.6;
   const fineThr = opts.fineThr ?? 2;
-  const wide = opts.wide ?? 0.25;
+  const wide = opts.wide ?? 0.38;
   const wideThr = opts.wideThr ?? 6;
   const { width: w, height: h, data } = raster;
-  if (fine > 0.001) {
-    const L = toGray(raster);
-    const blur = blur3Gray(L, w, h);
-    for (let i = 0, p = 0; i < L.length; i++, p += 4) {
-      const diff = L[i] - blur[i];
-      if (diff > fineThr || diff < -fineThr) {
-        const dlt = diff * fine;
-        data[p] = clamp255(data[p] + dlt);
-        data[p + 1] = clamp255(data[p + 1] + dlt);
-        data[p + 2] = clamp255(data[p + 2] + dlt);
-      }
+  const n = w * h;
+  if (!n) return raster;
+  const L = toGray(raster);
+  const b1 = fine > 0.001 ? blur3Gray(L, w, h) : L;
+  const b2 = wide > 0.001 ? blur3Gray(b1, w, h) : b1;
+  for (let i = 0, p = 0; i < n; i++, p += 4) {
+    let delta = 0;
+    if (fine > 0.001) {
+      const dh = L[i] - b1[i];
+      if (dh > fineThr || dh < -fineThr) delta += dh * fine;
+    }
+    if (wide > 0.001) {
+      const dw = b1[i] - b2[i];
+      if (dw > wideThr || dw < -wideThr) delta += dw * wide;
+    }
+    if (delta !== 0) {
+      data[p] = clamp255(data[p] + delta);
+      data[p + 1] = clamp255(data[p + 1] + delta);
+      data[p + 2] = clamp255(data[p + 2] + delta);
     }
   }
-  if (wide > 0.001) {
-    // Wide low-pass ≈ radius 2.2 px: two passes of the separable 3×3 blur.
-    const L = toGray(raster);
-    const b1 = blur3Gray(L, w, h);
-    const wideBlur = blur3Gray(b1, w, h);
-    for (let i = 0, p = 0; i < L.length; i++, p += 4) {
-      const diff = L[i] - wideBlur[i];
-      if (diff > wideThr || diff < -wideThr) {
-        const dlt = diff * wide;
-        data[p] = clamp255(data[p] + dlt);
-        data[p + 1] = clamp255(data[p + 1] + dlt);
-        data[p + 2] = clamp255(data[p + 2] + dlt);
-      }
-    }
-  }
+  return raster;
 }
 
 /**

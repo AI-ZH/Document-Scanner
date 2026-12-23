@@ -6,22 +6,27 @@ import { t, setLang, getLang, resolveLang, filterName, filterDesc } from './core
 import { APP_VERSION } from './core/version.js';
 import { store } from './core/store.js';
 import {
-  uid, fmtBytes, formatDateTime, defaultDocTitle, sanitizeFilename, escapeHtml, decodeImage, nextFrame,
+  uid, fmtBytes, formatDateTime, defaultDocTitle, sanitizeFilename, escapeHtml, decodeImage, decodeImageScaled, imageDimensions, nextFrame,
   rasterToCanvas,
 } from './core/util.js';
 import { FILTERS, fullQuad } from './cv/pipeline.js';
 import { PAPER_SIZES } from './cv/geometry.js';
 import {
   createPageFromPhoto, detectPageCorners, processStoredPage, processStoredPageQuick, drawToCanvas,
-  previewThumb,
+  previewThumb, clearPageCache, clearAllCaches,
 } from './core/processor.js';
+import {
+  isLowDpi, filterDocsByQuery, movePagesTo, moveSelectedBy,
+  docStorageUsage, clearDocOriginals,
+} from './core/organizer.js';
 import { decideCrop } from './core/crop-decision.js';
 import { icon, FILTER_ICONS } from './ui/icons.js';
-import { toast, openSheet, confirmDialog, promptDialog } from './ui/dom.js';
+import { toast, toastAction, openSheet, confirmDialog, promptDialog } from './ui/dom.js';
 import { CameraScanner } from './ui/camera.js';
 import { CropEditor } from './ui/crop-editor.js';
 import { saveFile, shareFile, canShare, androidBridge } from './export/files.js';
 import { exportPdf, exportImages } from './export/exporter.js';
+import { prewarmOcr } from './export/ocr.js';
 
 /* ------------------------------------------------------------------ state */
 
@@ -45,6 +50,10 @@ const state = {
   cropSrcCanvas: null,
   busy: false,
   routeSeq: 0,
+  searchQuery: '',
+  selectMode: false,
+  selected: new Set(),
+  storageMemory: false,
 };
 let deferredPrompt = null;
 
@@ -70,6 +79,20 @@ function metaLine(page) {
   const base = t('dpiLabel', { w: page.outW, h: page.outH, dpi: Math.round(page.dpi || 0) });
   return page.paperSize ? `${paperName(page.paperSize)} · ${base}` : base;
 }
+function dpiBadgeHtml(page) {
+  if (!page || (!isLowDpi(page) && !page.dpiBoost)) return '';
+  const boosted = !!page.dpiBoost;
+  return `<button class="dpi-warn ${boosted ? 'boosted' : ''}" data-act="editor-dpi-boost" type="button">${icon('info', 13)}<span>${escapeHtml(boosted ? t('dpiBoostActive') : t('lowDpiWarn'))}</span></button>`;
+}
+/** OCR vendor files cached into the persistent SW OCR cache on user request. */
+const OCR_OFFLINE_URLS = [
+  'vendor/tesseract/tesseract.esm.min.js',
+  'vendor/tesseract/worker.min.js',
+  'vendor/tesseract-core/tesseract-core-simd-lstm.wasm.js',
+  'vendor/tesseract-core/tesseract-core-lstm.wasm.js',
+  'vendor/tessdata/eng.traineddata.gz',
+  'vendor/tessdata/chi_sim.traineddata.gz',
+];
 
 /* Export options remembered between exports (and sessions). */
 const EXPORT_DEFAULTS = {
@@ -281,6 +304,9 @@ function cleanupView() {
   if (state.camera) { try { state.camera.destroy(); } catch { /* ignore */ } state.camera = null; }
   if (state.crop) { try { state.crop.destroy(); } catch { /* ignore */ } state.crop = null; }
   state.cropSrcCanvas = null;
+  // Release large decoded/warped RGBA caches on route changes (filter taps
+  // inside the editor never trigger this, so their cache reuse is intact).
+  try { clearAllCaches(); } catch { /* ignore */ }
 }
 
 async function handleRoute() {
@@ -314,25 +340,53 @@ function goHome() { state.pageIndex = 0; navTo('#/'); }
 
 /* ------------------------------------------------------------------- home */
 
+function docItemHtml(d, q = '') {
+  const n = d.pages.length;
+  const cover = d.cover || (d.pages[0] && d.pages[0].thumb) || '';
+  const query = q.trim().toLowerCase();
+  const titleHit = !query || String(d.title || '').toLowerCase().includes(query);
+  return `
+    <div class="doc-item" data-id="${escapeHtml(d.id)}">
+      <button class="doc-open" data-act="doc-open" data-id="${escapeHtml(d.id)}">
+        <span class="doc-cover">${cover ? `<img src="${cover}" alt="">` : icon('fileText', 26)}</span>
+        <span class="doc-info">
+          <span class="doc-name-row"><span class="doc-name">${escapeHtml(d.title || t('editorTitleDefault'))}</span>${!titleHit ? `<span class="match-tag">${escapeHtml(t('matchOcr'))}</span>` : ''}</span>
+          <span class="doc-sub">${escapeHtml(t('pageCount', { n }))} · ${escapeHtml(formatDateTime(d.updatedAt || d.createdAt || Date.now(), getLang()))}</span>
+        </span>
+        <span class="doc-chev">${icon('chevronRight', 20)}</span>
+      </button>
+      <button class="icon-btn doc-rename" data-act="doc-rename" data-id="${escapeHtml(d.id)}" aria-label="${escapeHtml(t('rename'))}">${icon('edit', 17)}</button>
+      <button class="icon-btn doc-del" data-act="doc-del" data-id="${escapeHtml(d.id)}" aria-label="${escapeHtml(t('delete'))}">${icon('trash', 19)}</button>
+    </div>`;
+}
+
+function docListInnerHtml(docs) {
+  const q = state.searchQuery.trim();
+  const filtered = filterDocsByQuery(docs, q);
+  if (!filtered.length) {
+    return `
+      <div class="empty-state search-empty">
+        <div class="empty-ic">${icon('search', 30)}</div>
+        <p class="empty-title">${escapeHtml(t('searchNoMatch'))}</p>
+        <p class="empty-sub">${escapeHtml(t('searchNoMatchSub'))}</p>
+      </div>`;
+  }
+  return `<div class="doc-list">${filtered.map((d) => docItemHtml(d, q)).join('')}</div>`;
+}
+
+function updateHomeResults() {
+  const wrap = document.querySelector('#app .doc-list-wrap');
+  if (wrap) wrap.innerHTML = docListInnerHtml(state.docs);
+  const cnt = document.querySelector('#app .recent .section-count');
+  if (cnt) cnt.textContent = String(filterDocsByQuery(state.docs, state.searchQuery).length);
+  const clr = document.querySelector('#app .search-clear');
+  if (clr) clr.hidden = !state.searchQuery.trim();
+}
+
 function homeHtml(docs) {
   const lang = getLang();
   const showInstall = !isStandalone() && (deferredPrompt || isIOS());
-  const items = docs.map((d) => {
-    const n = d.pages.length;
-    const cover = d.cover || (d.pages[0] && d.pages[0].thumb) || '';
-    return `
-      <div class="doc-item" data-id="${escapeHtml(d.id)}">
-        <button class="doc-open" data-act="doc-open" data-id="${escapeHtml(d.id)}">
-          <span class="doc-cover">${cover ? `<img src="${cover}" alt="">` : icon('fileText', 26)}</span>
-          <span class="doc-info">
-            <span class="doc-name">${escapeHtml(d.title || t('editorTitleDefault'))}</span>
-            <span class="doc-sub">${escapeHtml(t('pageCount', { n }))} · ${escapeHtml(formatDateTime(d.updatedAt || d.createdAt || Date.now(), lang))}</span>
-          </span>
-          <span class="doc-chev">${icon('chevronRight', 20)}</span>
-        </button>
-        <button class="icon-btn doc-del" data-act="doc-del" data-id="${escapeHtml(d.id)}" aria-label="${escapeHtml(t('delete'))}">${icon('trash', 19)}</button>
-      </div>`;
-  }).join('');
+  const hasDocs = docs.length > 0;
 
   return `
     <section class="view view-home">
@@ -367,9 +421,15 @@ function homeHtml(docs) {
         <section class="recent">
           <div class="section-head">
             <h3>${escapeHtml(t('recent'))}</h3>
-            ${docs.length ? `<span class="section-count">${docs.length}</span>` : ''}
+            ${hasDocs ? `<span class="section-count">${filterDocsByQuery(docs, state.searchQuery).length}</span>` : ''}
           </div>
-          ${docs.length ? `<div class="doc-list">${items}</div>` : `
+          ${hasDocs ? `
+          <div class="search-bar">
+            <span class="search-ic">${icon('search', 18)}</span>
+            <input class="search-input" id="home-search" type="search" placeholder="${escapeHtml(t('searchPlaceholder'))}" value="${escapeHtml(state.searchQuery)}" autocomplete="off">
+            <button class="icon-btn search-clear" data-act="home-search-clear" type="button" ${state.searchQuery.trim() ? '' : 'hidden'} aria-label="${escapeHtml(t('searchClear'))}">${icon('x', 16)}</button>
+          </div>
+          <div class="doc-list-wrap">${docListInnerHtml(docs)}</div>` : `
           <div class="empty-state">
             <div class="empty-ic">${icon('folder', 34)}</div>
             <p class="empty-title">${escapeHtml(t('recentEmpty'))}</p>
@@ -395,6 +455,14 @@ async function renderHome(seq = state.routeSeq) {
   if (seq !== state.routeSeq) return;
   state.docs = docs;
   appRoot().innerHTML = homeHtml(docs);
+  const input = document.getElementById('home-search');
+  if (input) {
+    input.addEventListener('input', () => {
+      state.searchQuery = input.value;
+      updateHomeResults();
+    });
+  }
+  updateBgIndicator();
 }
 
 /* ------------------------------------------------------------ import flow */
@@ -491,9 +559,10 @@ function editorHtml(doc, idx) {
   const page = doc.pages[idx];
   const n = doc.pages.length;
   const thumbs = doc.pages.map((p, i) => `
-    <button class="thumb ${i === idx ? 'on' : ''}" data-act="editor-select" data-index="${i}">
-      <img src="${p.thumb || ''}" alt="">
+    <button class="thumb ${i === idx && !state.selectMode ? 'on' : ''} ${state.selected.has(i) ? 'sel' : ''}" data-act="editor-select" data-index="${i}" data-page-id="${escapeHtml(p.id)}" draggable="false">
+      <img src="${p.thumb || ''}" alt="" draggable="false">
       <span class="thumb-num">${i + 1}</span>
+      ${state.selectMode ? `<span class="thumb-check">${icon('check', 12)}</span>` : ''}
     </button>`).join('');
   const filters = FILTERS.map((f) => `
     <button class="filter-chip ${f === page.filter ? 'on' : ''}" data-act="editor-filter" data-filter="${f}" role="tab" aria-selected="${f === page.filter}">
@@ -519,6 +588,7 @@ function editorHtml(doc, idx) {
         <div class="editor-meta">
           <span class="pill">${escapeHtml(t('editorPages', { i: idx + 1, n }))}</span>
           ${page.outW ? `<span class="meta-text">${escapeHtml(metaLine(page))}</span>` : ''}
+          ${dpiBadgeHtml(page)}
         </div>
         ${cropReview ? `
         <button class="crop-review-bar" data-act="editor-crop" type="button">
@@ -534,8 +604,8 @@ function editorHtml(doc, idx) {
         <div class="filter-strip" role="tablist">${filters}</div>
         <p class="filter-desc">${escapeHtml(filterDesc(page.filter))}</p>
         <div class="action-row">
-          <button class="act-chip ${cropReview ? 'needs-review' : ''}" data-act="editor-crop">${icon('crop', 18)}<span>${escapeHtml(t('editorAdjust'))}</span></button>
-          <button class="act-chip toggle ${autoCropOn ? 'on' : ''}" data-act="editor-autocrop" aria-pressed="${autoCropOn}">${icon('scanLine', 18)}<span>${escapeHtml(t('editorAutoCrop'))}</span></button>
+          <button class="act-chip ${cropReview ? 'needs-review' : ''} ${page.origRemoved ? 'is-muted' : ''}" data-act="editor-crop">${icon('crop', 18)}<span>${escapeHtml(t('editorAdjust'))}</span></button>
+          <button class="act-chip toggle ${autoCropOn && !page.origRemoved ? 'on' : ''} ${page.origRemoved ? 'is-muted' : ''}" data-act="editor-autocrop" aria-pressed="${autoCropOn && !page.origRemoved}">${icon('scanLine', 18)}<span>${escapeHtml(t('editorAutoCrop'))}</span></button>
           <button class="act-chip ${paperLocked(page) ? 'on' : ''}" data-act="editor-paper" title="${escapeHtml(t('editorPaperHint'))}">${icon('fileText', 18)}<span>${escapeHtml(t('editorPaper'))} · ${escapeHtml(paperChipLabel(page))}</span></button>
           <button class="act-chip toggle ${textCropOn && !paperLocked(page) ? 'on' : ''} ${paperLocked(page) ? 'is-locked' : ''}" data-act="editor-textcrop" aria-pressed="${textCropOn && !paperLocked(page)}" aria-disabled="${paperLocked(page)}" title="${escapeHtml(t('editorTextCropHint'))}">${icon('fileText', 18)}<span>${escapeHtml(t('editorTextCrop'))}</span></button>
           <button class="act-chip" data-act="editor-rotate">${icon('rotateCw', 18)}<span>${escapeHtml(t('editorRotate'))}</span></button>
@@ -545,9 +615,25 @@ function editorHtml(doc, idx) {
         </div>
       </div>
       <footer class="thumbs-bar">
-        <div class="thumbs-scroll">
+        ${state.selectMode ? `
+        <div class="select-bar">
+          <button class="sel-btn sel-count" data-act="editor-select-all" type="button">${icon('checkCircle', 14)}<span class="sel-count-txt">${escapeHtml(state.selected.size ? t('selectedCount', { n: state.selected.size }) : t('selectAll'))}</span></button>
+          <button class="sel-btn" data-act="editor-move-early" type="button" ${state.selected.size ? '' : 'disabled'}>${escapeHtml(t('moveEarly'))}</button>
+          <button class="sel-btn" data-act="editor-move-late" type="button" ${state.selected.size ? '' : 'disabled'}>${escapeHtml(t('moveLater'))}</button>
+          <button class="sel-btn" data-act="editor-move-doc" type="button" ${state.selected.size ? '' : 'disabled'}>${escapeHtml(t('moveToDoc'))}</button>
+          <button class="sel-btn danger" data-act="editor-delete-selected" type="button" ${state.selected.size ? '' : 'disabled'} aria-label="${escapeHtml(t('delete'))}">${icon('trash', 15)}</button>
+          <button class="sel-btn on" data-act="editor-select-mode" type="button">${escapeHtml(t('exitSelect'))}</button>
+        </div>` : `
+        <div class="thumbs-tools">
+          <span class="thumbs-tip">${escapeHtml(t('pageCount', { n }))} · ${escapeHtml(t('sortDragHint'))}</span>
+          <div class="thumbs-tool-btns">
+            <button class="tool-chip" data-act="editor-select-mode" type="button">${icon('checkCircle', 13)}<span>${escapeHtml(t('selectPages'))}</span></button>
+            <button class="tool-chip" data-act="editor-batch" type="button">${icon('layers', 13)}<span>${escapeHtml(t('editorMoreBatch'))}</span></button>
+          </div>
+        </div>`}
+        <div class="thumbs-scroll ${state.selectMode ? 'in-select' : ''}">
           ${thumbs}
-          <button class="thumb thumb-add" data-act="editor-add" aria-label="${escapeHtml(t('editorAddPage'))}">${icon('plus', 22)}</button>
+          ${state.selectMode ? '' : `<button class="thumb thumb-add" data-act="editor-add" aria-label="${escapeHtml(t('editorAddPage'))}">${icon('plus', 22)}</button>`}
         </div>
       </footer>
     </section>`;
@@ -771,16 +857,18 @@ async function setPreview(doc, page) {
   let blob = null;
   try { blob = await store.getBlob(store.blobKey(doc.id, page.id, 'proc')); } catch { blob = null; }
   if (!blob) { drawPageThumb(cv, page); return; }
+  const dim = await imageDimensions(blob);
+  const bw = page.outW || (dim && dim.width) || 1200, bh = page.outH || (dim && dim.height) || 900;
+  const k = Math.min(1, 1600 / Math.max(bw, bh));
+  const w = Math.max(1, Math.round(bw * k));
+  const h = Math.max(1, Math.round(bh * k));
   let bmp = null;
-  try { bmp = await decodeImage(blob); } catch { return; }
+  try { bmp = await decodeImageScaled(blob, w, h); } catch { return; }
   const cur = document.querySelector('#app .preview-img');
   if (!cur || state.doc !== doc || doc.pages[state.pageIndex] !== page) {
-    if (bmp.close) bmp.close();
+    if (bmp && bmp.close) bmp.close();
     return;
   }
-  const k = Math.min(1, 1600 / Math.max(bmp.width, bmp.height));
-  const w = Math.max(1, Math.round(bmp.width * k));
-  const h = Math.max(1, Math.round(bmp.height * k));
   cur.width = w; cur.height = h;
   const ctx = cur.getContext('2d');
   ctx.imageSmoothingEnabled = true;
@@ -840,7 +928,11 @@ function syncEditorControls(page) {
     if (el) { el.classList.toggle('on', !!on); el.setAttribute('aria-pressed', String(!!on)); }
   };
   const locked = paperLocked(page);
-  toggle('editor-autocrop', page.autoCrop !== false);
+  toggle('editor-autocrop', page.autoCrop !== false && !page.origRemoved);
+  const acChip = root.querySelector('.act-chip[data-act="editor-autocrop"]');
+  if (acChip) acChip.classList.toggle('is-muted', !!page.origRemoved);
+  const cChip = root.querySelector('.act-chip[data-act="editor-crop"]');
+  if (cChip) cChip.classList.toggle('is-muted', !!page.origRemoved);
   toggle('editor-textcrop', page.textCrop !== false && !locked);
   toggle('editor-deskew', page.autoDeskew !== false);
   toggle('editor-border', page.trimBorder !== false);
@@ -868,6 +960,17 @@ function syncEditorControls(page) {
   if (meta) {
     meta.textContent = page.outW ? metaLine(page) : '';
     meta.hidden = !page.outW;
+  }
+  const wantDpiBadge = isLowDpi(page) || !!page.dpiBoost;
+  let dBadge = metaRow && metaRow.querySelector('.dpi-warn');
+  if (metaRow && wantDpiBadge && !dBadge) {
+    metaRow.insertAdjacentHTML('beforeend', dpiBadgeHtml(page));
+  } else if (dBadge && !wantDpiBadge) {
+    dBadge.remove();
+  } else if (dBadge) {
+    dBadge.classList.toggle('boosted', !!page.dpiBoost);
+    const sp = dBadge.querySelector('span');
+    if (sp) sp.textContent = page.dpiBoost ? t('dpiBoostActive') : t('lowDpiWarn');
   }
 
   // The filmstrip <img> is painted once at mount; reprocessing rewrites
@@ -909,10 +1012,41 @@ function syncEditorControls(page) {
    and the whole editor is never blocked while a bitmap is being rebuilt. */
 const reprocessQueue = new Map();
 let reprocessRunning = false;
+const activePageJobs = new Set(); // `${docId}:${pageId}` locks for cross-queue dedupe
+const pendingRuns = new Map();    // docId -> { promise, listeners:Set }
+const bgStats = { total: 0, done: 0 };
+let reprocessIdleWaiters = [];
+
+function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
+const jobKey = (docId, pageId) => `${docId}:${pageId}`;
+
+function waitForReprocessIdle() {
+  if (!reprocessRunning && !reprocessQueue.size) return Promise.resolve();
+  return new Promise((res) => reprocessIdleWaiters.push(res));
+}
+
+function updateBgIndicator() {
+  let el = document.getElementById('bg-work-pill');
+  const show = state.view === 'home' && (pendingRuns.size > 0 || reprocessRunning);
+  if (!show) {
+    if (el) el.remove();
+    if (!pendingRuns.size && !reprocessRunning) { bgStats.total = 0; bgStats.done = 0; }
+    return;
+  }
+  if (!el) {
+    el = document.createElement('div');
+    el.id = 'bg-work-pill';
+    el.className = 'bg-work-pill';
+    el.innerHTML = `<span class="spinner"></span><span></span>`;
+    document.body.appendChild(el);
+  }
+  const span = el.querySelector('span:last-child');
+  if (span) span.textContent = bgStats.total > 0 ? t('bgWorking', { d: Math.min(bgStats.done, bgStats.total), n: bgStats.total }) : t('loading');
+}
 
 function scheduleReprocess(doc, page) {
   if (!doc || !page) return;
-  reprocessQueue.set(`${doc.id}:${page.id}`, { doc, page });
+  reprocessQueue.set(jobKey(doc.id, page.id), { doc, page });
   if (!reprocessRunning) runReprocessQueue();
 }
 
@@ -924,6 +1058,10 @@ async function runReprocessQueue() {
     while (reprocessQueue.size) {
       const [key, job] = reprocessQueue.entries().next().value;
       reprocessQueue.delete(key);
+      const jkey = jobKey(job.doc.id, job.page.id);
+      while (activePageJobs.has(jkey)) await sleep(100);
+      if (!job.doc.pages.includes(job.page)) continue;
+      activePageJobs.add(jkey);
       try {
         const paint = (raster) => {
           if (state.view === 'editor' && state.doc === job.doc && job.doc.pages[state.pageIndex] === job.page) {
@@ -934,30 +1072,46 @@ async function runReprocessQueue() {
         // pixels), then the full-resolution render replaces it and is stored.
         const snap = {};
         for (const k of ['outW', 'outH', 'dpi', 'skew', 'textTrimmed', 'bilevel', 'cropped',
-          'cropSource', 'thumb', 'processedAt', 'bytes', '_type', 'paperSize', 'ocrLangs']) snap[k] = job.page[k];
+          'cropSource', 'thumb', 'processedAt', 'bytes', '_type', 'paperSize', 'ocrLangs', 'procRotation']) snap[k] = job.page[k];
         await processStoredPage(job.doc, job.page, { maxSide: 820, store: false, onRaster: paint });
         Object.assign(job.page, snap);
         if (reprocessQueue.has(key)) continue; // a newer tap landed: skip the slow pass
         await processStoredPage(job.doc, job.page, { onRaster: paint });
+        if (!job.doc.pages.includes(job.page)) {
+          // Deleted while rendering: remove the freshly written blobs, do not re-save metadata.
+          try { await store.deleteBlobsByPrefix(`${job.doc.id}:${job.page.id}:`); } catch { /* ignore */ }
+          clearPageCache(job.doc.id, job.page.id);
+          continue;
+        }
         syncDocCover(job.doc);
         await store.putDoc(job.doc);
       } catch (e) {
         console.warn('[reprocess]', e);
         toast(t('errProcessing', { msg: (e && e.message) || String(e) }));
+      } finally {
+        activePageJobs.delete(jkey);
       }
-      if (state.view === 'editor' && state.doc === job.doc) syncEditorControls(job.page);
+      if (state.view === 'editor' && state.doc === job.doc && job.doc.pages.includes(job.page)) {
+        syncEditorControls(docPagesCurrent(job.doc));
+      }
     }
   } finally {
     reprocessRunning = false;
     setReprocessing(false);
+    const ws = reprocessIdleWaiters.splice(0);
+    ws.forEach((r) => r());
+    updateBgIndicator();
   }
 }
+
+function docPagesCurrent(doc) { return doc.pages[state.pageIndex] || doc.pages[0] || null; }
 
 function setReprocessing(on) {
   const el = document.querySelector('#app .preview-progress');
   if (el) el.classList.toggle('on', !!on);
   const wrap = document.querySelector('#app .preview-wrap');
   if (wrap) wrap.classList.toggle('is-busy', !!on);
+  updateBgIndicator();
 }
 
 /** Apply a page edit and refresh the preview without blocking the UI. */
@@ -973,46 +1127,116 @@ function reprocessCurrent() {
 /**
  * Render any page that has not been processed yet.
  *
- * Never blocks the editor behind an overlay: the page thumbnail is already on
- * screen, then a small preview pass (<= 760 px) paints the real result within
- * a few hundred milliseconds, and the full-resolution pass replaces it and is
- * persisted. Only the slim progress bar at the top of the preview is shown.
+ * BUG-2 fix: this runner is NOT tied to the editor route any more — leaving
+ * the editor or switching tabs lets remaining pages finish in the background.
+ * It processes the page the user is currently viewing first, deduplicates with
+ * the reprocess queue and itself (repeated calls join the same run), skips
+ * deleted pages/documents (and never writes results back into deleted docs),
+ * and exportPdf callers await this same function to guarantee every page is
+ * processed before packaging.
  */
-async function processPending(doc) {
-  const pending = doc.pages.filter((p) => !p.processedAt || !p.outW);
-  if (!pending.length) return false;
-  setReprocessing(true);
-  await nextFrame();
+async function processOnePendingPage(doc, page) {
+  const key = jobKey(doc.id, page.id);
+  while (activePageJobs.has(key)) await sleep(100);
+  if (!doc.pages.includes(page)) return false;
+  activePageJobs.add(key);
   try {
-    for (let k = 0; k < pending.length; k++) {
-      if (state.doc !== doc || state.view !== 'editor') break;
-      const page = pending[k];
-      const paint = (raster) => {
-        if (state.view === 'editor' && state.doc === doc && doc.pages[state.pageIndex] === page) {
-          drawRasterToPreview(raster);
-        }
-      };
-      try {
-        // Pass 1 — decode already downscaled and render a 760 px preview, so
-        // something real is on screen almost at once without ever allocating
-        // the full-resolution pixel buffer on the main thread.
-        await processStoredPageQuick(doc, page, { maxSide: 760, onRaster: paint });
-        await nextFrame();
-        if (state.doc !== doc || state.view !== 'editor') break;
-        // Pass 2 — full-resolution render, persisted.
-        await processStoredPage(doc, page, { onRaster: paint });
-      } catch (e) {
-        console.warn('[process]', e);
-        toast(t('errProcessing', { msg: (e && e.message) || String(e) }));
+    const paint = (raster) => {
+      if (state.view === 'editor' && state.doc === doc && doc.pages[state.pageIndex] === page) {
+        drawRasterToPreview(raster);
       }
-      syncDocCover(doc);
-      try { await store.putDoc(doc); } catch (e) { console.warn('[save]', e); }
-      if (state.view === 'editor' && state.doc === doc) syncEditorControls(doc.pages[state.pageIndex]);
+    };
+    if (!page.origRemoved) {
+      await processStoredPageQuick(doc, page, { maxSide: 760, onRaster: paint });
+      await nextFrame();
     }
+    if (!doc.pages.includes(page)) return false;
+    await processStoredPage(doc, page, { onRaster: paint });
+    if (!doc.pages.includes(page) || doc.trashedAt || !(await store.getDoc(doc.id))) {
+      try { await store.deleteBlobsByPrefix(`${doc.id}:${page.id}:`); } catch { /* ignore */ }
+      clearPageCache(doc.id, page.id);
+      return false;
+    }
+    syncDocCover(doc);
+    await store.putDoc(doc);
+    return !!(page.processedAt && page.outW);
+  } catch (e) {
+    console.warn('[process]', e);
+    toast(t('errProcessing', { msg: (e && e.message) || String(e) }));
+    return false;
   } finally {
-    setReprocessing(false);
+    activePageJobs.delete(key);
   }
-  return true;
+}
+
+function processPending(doc, opts = {}) {
+  if (!doc || !doc.pages) return Promise.resolve(false);
+  const existing = pendingRuns.get(doc.id);
+  if (existing) {
+    if (opts.onProgress) existing.listeners.add(opts.onProgress);
+    return existing.promise;
+  }
+  const listeners = new Set();
+  if (opts.onProgress) listeners.add(opts.onProgress);
+  const initialPending = doc.pages.filter((p) => !p.processedAt || !p.outW).length;
+  bgStats.total += initialPending;
+  setReprocessing(true);
+
+  const entry = { listeners, promise: null };
+  entry.promise = (async () => {
+    let didAny = false;
+    const attempts = new Map();
+    try {
+      while (true) {
+        const eligible = doc.pages.filter((p) => {
+          const key = jobKey(doc.id, p.id);
+          return (!p.processedAt || !p.outW)
+            && !reprocessQueue.has(key) && !activePageJobs.has(key)
+            && (attempts.get(key) || 0) < 2;
+        });
+        if (!eligible.length) {
+          const waitingOthers = [...reprocessQueue.keys()].some((k) => k.startsWith(`${doc.id}:`))
+            || doc.pages.some((p) => activePageJobs.has(jobKey(doc.id, p.id)));
+          if (!waitingOthers) break;
+          await sleep(150);
+          continue;
+        }
+        // Current visible page first, then document order.
+        let target = eligible[0];
+        if (state.doc === doc && state.view === 'editor') {
+          const cur = doc.pages[state.pageIndex];
+          if (cur && eligible.includes(cur)) target = cur;
+        }
+        const tKey = jobKey(doc.id, target.id);
+        attempts.set(tKey, (attempts.get(tKey) || 0) + 1);
+        const ok = await processOnePendingPage(doc, target);
+        if (ok) {
+          didAny = true;
+          bgStats.done++;
+          for (const fn of listeners) { try { fn({ done: bgStats.done, total: Math.max(bgStats.total, bgStats.done) }); } catch { /* ignore */ } }
+        }
+        if (state.view === 'editor' && state.doc === doc) {
+          const curPage = docPagesCurrent(doc);
+          if (curPage) syncEditorControls(curPage);
+        }
+        updateBgIndicator();
+      }
+    } finally {
+      pendingRuns.delete(doc.id);
+      setReprocessing(reprocessRunning || pendingRuns.size > 0);
+      if (state.view === 'home') {
+        // Refresh covers/counts on home without clobbering an active search input.
+        store.listDocs().then((d) => {
+          state.docs = d;
+          if (document.activeElement && document.activeElement.id === 'home-search') updateHomeResults();
+          else renderHome(state.routeSeq);
+        }).catch(() => {});
+      }
+    }
+    return didAny;
+  })();
+  pendingRuns.set(doc.id, entry);
+  return entry.promise;
 }
 
 /**
@@ -1036,7 +1260,8 @@ async function renderEditorRoute(docId, seq = state.routeSeq) {
   let doc = null;
   try { doc = await store.getDoc(docId); } catch (e) { console.warn(e); }
   if (seq !== state.routeSeq) return;
-  if (!doc || !doc.pages.length) { goHome(); return; }
+  if (!doc || !doc.pages.length || doc.trashedAt) { goHome(); return; }
+  if (!state.doc || state.doc.id !== doc.id) { state.selectMode = false; state.selected = new Set(); }
   state.doc = doc;
   state.pageIndex = Math.max(0, Math.min(doc.pages.length - 1, state.pageIndex));
   const migrated = migrateDoc(doc);
@@ -1065,28 +1290,331 @@ function migrateDoc(doc) {
   return changed;
 }
 
+const undoTimers = new Map(); // token -> timeout id (never persisted)
+
+function clearUndoTimer(token) {
+  if (token && undoTimers.has(token)) { clearTimeout(undoTimers.get(token)); undoTimers.delete(token); }
+}
+
+/** Purge leftover trashed documents from an earlier session that never committed. */
+async function purgeStaleTrash() {
+  try {
+    const list = await store.listTrashedDocs();
+    for (const d of list) {
+      if (!d.pages.length || Date.now() - (d.trashedAt || 0) > 60000) await store.deleteDoc(d.id);
+    }
+  } catch (e) { console.warn('[trash purge]', e); }
+}
+
+function remapSelectionAfterRemove(selected, removedSet) {
+  const next = new Set();
+  for (const i of Array.from(selected).sort((a, b) => a - b)) {
+    if (removedSet.has(i)) continue;
+    let pos = 0;
+    for (let k = 0; k < i; k++) if (!removedSet.has(k)) pos++;
+    next.add(pos);
+  }
+  return next;
+}
+
+/** Delete pages immediately (no blocking dialog) and offer a 6.5 s Undo toast. */
+async function deletePagesWithUndo(doc, indices) {
+  if (!doc || !indices.length) return;
+  const valid = Array.from(new Set(indices.filter((i) => Number.isInteger(i) && i >= 0 && i < doc.pages.length))).sort((a, b) => a - b);
+  if (!valid.length) return;
+  const entries = valid.map((i) => ({ page: doc.pages[i], index: i }));
+  const removedSet = new Set(valid);
+  const currentId = doc.pages[state.pageIndex] && doc.pages[state.pageIndex].id;
+  const removedIds = new Set(entries.map((e) => e.page.id));
+
+  doc.pages = doc.pages.filter((_, i) => !removedSet.has(i));
+  for (const [k, job] of reprocessQueue.entries()) if (job.doc === doc && removedIds.has(job.page.id)) reprocessQueue.delete(k);
+  for (const p of entries.map((e) => e.page)) clearPageCache(doc.id, p.id);
+  state.selected = remapSelectionAfterRemove(state.selected, removedSet);
+  const keptIdx = doc.pages.findIndex((p) => p.id === currentId);
+  state.pageIndex = doc.pages.length ? (keptIdx >= 0 ? keptIdx : Math.min(valid[0], doc.pages.length - 1)) : 0;
+
+  let lastPageMode = false;
+  const token = Symbol('page-undo');
+  if (!doc.pages.length) {
+    // Deleting the very last page soft-trashes the doc metadata so Undo can
+    // bring back both page and blobs untouched.
+    lastPageMode = true;
+    doc.trashedAt = Date.now();
+    await store.putDoc(doc);
+    state.selectMode = false;
+    state.selected = new Set();
+    state.doc = null;
+    goHome();
+  } else {
+    syncDocCover(doc);
+    try { await store.putDoc(doc); } catch (e) { console.warn(e); }
+    if (state.view === 'editor' && state.doc === doc) refreshEditor();
+  }
+
+  const commit = () => {
+    clearUndoTimer(token);
+    (async () => {
+      try {
+        if (lastPageMode) {
+          if (doc.trashedAt && !doc.pages.length) await store.deleteDoc(doc.id);
+        } else {
+          for (const e of entries) {
+            if (!doc.pages.includes(e.page)) await store.deleteBlobsByPrefix(`${doc.id}:${e.page.id}:`);
+          }
+        }
+      } catch (e) { console.warn('[undo commit]', e); }
+    })();
+  };
+  undoTimers.set(token, setTimeout(commit, 6500));
+
+  toastAction(t('deletedPageToast', { n: entries.length }), t('undo'), async () => {
+    clearUndoTimer(token);
+    try {
+      if (lastPageMode) {
+        delete doc.trashedAt;
+        doc.pages = entries.map((e) => e.page);
+        await store.putDoc(doc);
+        state.pageIndex = 0;
+        navTo(`#/doc/${encodeURIComponent(doc.id)}`);
+      } else {
+        if (!(await store.getDoc(doc.id))) return;
+        for (const e of entries) {
+          if (!doc.pages.includes(e.page)) doc.pages.splice(Math.min(e.index, doc.pages.length), 0, e.page);
+        }
+        syncDocCover(doc);
+        await store.putDoc(doc);
+        if (state.view === 'editor' && state.doc === doc) { refreshEditor(); }
+      }
+    } catch (e) { console.warn('[undo]', e); }
+  }, { duration: 6500 });
+}
+
 async function deleteCurrentPage() {
   const doc = state.doc;
   if (!doc) return;
-  const page = doc.pages[state.pageIndex];
-  if (!page) return;
-  const body = t('editorDeleteConfirm') + (doc.pages.length === 1 ? ' ' + t('editorDeleteLast') : '');
-  const ok = await confirmDialog({
-    title: `${t('editorDeletePage')}?`, body, confirmLabel: t('delete'), cancelLabel: t('cancel'), danger: true,
-  });
-  if (!ok) return;
-  doc.pages.splice(state.pageIndex, 1);
-  try { await store.deleteBlobsByPrefix(`${doc.id}:${page.id}:`); } catch (e) { console.warn(e); }
-  if (!doc.pages.length) {
-    try { await store.deleteDoc(doc.id); } catch (e) { console.warn(e); }
-    state.doc = null;
-    goHome();
-    return;
+  if (!doc.pages[state.pageIndex]) return;
+  await deletePagesWithUndo(doc, [state.pageIndex]);
+}
+
+/** Copy page blobs to a new docId prefix then remove old keys (copy-first = safe). */
+async function movePageBlobs(fromDocId, toDocId, page) {
+  const kinds = ['orig', 'proc'];
+  if (Array.isArray(page.ocrLangs)) for (const l of page.ocrLangs) kinds.push(`ocr:${l}`);
+  for (const kind of kinds) {
+    const srcKey = store.blobKey(fromDocId, page.id, kind);
+    const blob = await store.getBlob(srcKey);
+    if (blob) await store.putBlob(store.blobKey(toDocId, page.id, kind), blob);
   }
-  doc.cover = doc.pages[0].thumb || '';
-  state.pageIndex = Math.min(state.pageIndex, doc.pages.length - 1);
-  try { await store.putDoc(doc); } catch (e) { console.warn(e); }
-  refreshEditor();
+  for (const kind of kinds) await store.deleteBlob(store.blobKey(fromDocId, page.id, kind));
+}
+
+async function movePagesBetweenDocs(srcDoc, indices, targetDoc, positionMap = null) {
+  const sorted = Array.from(new Set(indices)).filter((i) => i >= 0 && i < srcDoc.pages.length).sort((a, b) => a - b);
+  const moving = sorted.map((i) => srcDoc.pages[i]);
+  if (!moving.length || srcDoc === targetDoc) return { moved: 0 };
+  const origIndices = positionMap || sorted;
+  const movingSet = new Set(moving);
+  for (const p of moving) await movePageBlobs(srcDoc.id, targetDoc.id, p);
+  srcDoc.pages = srcDoc.pages.filter((p) => !movingSet.has(p));
+  targetDoc.pages = targetDoc.pages.concat(moving);
+  syncDocCover(srcDoc); syncDocCover(targetDoc);
+  if (!srcDoc.pages.length) srcDoc.trashedAt = Date.now();
+  await store.putDoc(srcDoc);
+  await store.putDoc(targetDoc);
+  return { moved: moving.length, pages: moving, origIndices };
+}
+
+async function undoMovePages(srcDoc, targetDoc, info) {
+  const movingSet = new Set(info.pages || []);
+  for (const p of info.pages) await movePageBlobs(targetDoc.id, srcDoc.id, p);
+  targetDoc.pages = targetDoc.pages.filter((p) => !movingSet.has(p));
+  info.origIndices.forEach((idx, k) => {
+    const p = info.pages[k];
+    if (!srcDoc.pages.includes(p)) srcDoc.pages.splice(Math.min(idx, srcDoc.pages.length), 0, p);
+  });
+  syncDocCover(srcDoc); syncDocCover(targetDoc);
+  if (srcDoc.pages.length) delete srcDoc.trashedAt;
+  await store.putDoc(srcDoc);
+  if (!targetDoc.pages.length) await store.deleteDoc(targetDoc.id);
+  else await store.putDoc(targetDoc);
+  if (state.view === 'editor' && state.doc) {
+    if (state.doc.id === srcDoc.id) { state.doc = srcDoc; refreshEditor(); }
+    else if (state.doc.id === targetDoc.id) { state.doc = targetDoc; refreshEditor(); }
+  }
+}
+
+function openMoveToDocSheet(doc, indices) {
+  if (!indices.length) return;
+  openSheet({
+    title: t('moveToDocTitle'),
+    html: `<div class="option-list" id="move-doc-list"><p class="hint">${escapeHtml(t('loading'))}</p></div>`,
+    mount: (sheetEl, close) => {
+      (async () => {
+        const docs = (await store.listDocs()).filter((d) => d.id !== doc.id);
+        const list = sheetEl.querySelector('#move-doc-list');
+        if (!list) return;
+        const newRow = `<button class="option-row" data-target="new"><span class="option-ic">${icon('plus', 22)}</span><span class="option-text"><b>${escapeHtml(t('moveToNewDoc'))}</b></span>${icon('chevronRight', 20, 'muted')}</button>`;
+        const rows = docs.map((d) => `
+          <button class="option-row" data-target="${escapeHtml(d.id)}">
+            <span class="option-ic">${icon('folder', 22)}</span>
+            <span class="option-text"><b>${escapeHtml(d.title || t('editorTitleDefault'))}</b><small>${escapeHtml(t('pageCount', { n: d.pages.length }))}</small></span>
+            ${icon('chevronRight', 20, 'muted')}
+          </button>`).join('');
+        list.innerHTML = newRow + rows;
+        list.addEventListener('click', async (e) => {
+          const b = e.target.closest('[data-target]');
+          if (!b) return;
+          const key = b.dataset.target;
+          let target = key === 'new' ? null : docs.find((d) => d.id === key);
+          close();
+          if (key === 'new') target = newDoc();
+          if (!target) return;
+          const activeId = doc.pages[state.pageIndex] && doc.pages[state.pageIndex].id;
+          const info = await movePagesBetweenDocs(doc, indices, target);
+          if (!info.moved) return;
+          state.selected = new Set();
+          state.selectMode = false;
+          if (!doc.pages.length) {
+            state.doc = null;
+            goHome();
+          } else {
+            state.pageIndex = Math.max(0, doc.pages.findIndex((p) => p.id === activeId));
+            if (state.view === 'editor' && state.doc === doc) refreshEditor();
+          }
+          toastAction(t('pagesMovedToast', { n: info.moved }), t('undo'), () => undoMovePages(doc, target, info), { duration: 6500 });
+        });
+      })();
+    },
+  });
+}
+
+function openBatchSheet(doc) {
+  const cur = doc.pages[state.pageIndex];
+  if (!cur) return;
+  const opt = (kind, ic, label, sub) => `
+    <button class="option-row" data-batch="${kind}">
+      <span class="option-ic">${icon(ic, 22)}</span>
+      <span class="option-text"><b>${escapeHtml(label)}</b><small>${escapeHtml(sub)}</small></span>
+      ${icon('chevronRight', 20, 'muted')}
+    </button>`;
+  openSheet({
+    title: t('batchTitle'),
+    html: `<div class="option-list batch-list">${[
+      opt('rotate', 'rotateCw', t('batchRotateAll'), t('pageCount', { n: doc.pages.length })),
+      opt('filter', 'sparkles', t('batchFilterAll', { name: filterName(cur.filter) }), filterDesc(cur.filter)),
+      opt('paper', 'fileText', t('batchPaperAll', { name: paperChipLabel(cur) }), t('paperPickedSub', { w: cur.outW || 0, h: cur.outH || 0 })),
+    ].join('')}</div>`,
+    mount: (sheetEl, close) => {
+      sheetEl.querySelectorAll('[data-batch]').forEach((b) => b.addEventListener('click', async () => {
+        const kind = b.dataset.batch;
+        close();
+        const label = kind === 'rotate' ? t('batchRotateAll') : kind === 'filter' ? t('batchFilterAll', { name: filterName(cur.filter) }) : t('batchPaperAll', { name: paperChipLabel(cur) });
+        const ok = await confirmDialog({ title: t('batchTitle'), body: `${label} — ${t('pageCount', { n: doc.pages.length })}`, confirmLabel: t('ok') });
+        if (!ok || state.doc !== doc) return;
+        if (kind === 'rotate') {
+          for (const p of doc.pages) p.rotation = ((p.rotation || 0) + 1) % 4;
+        } else if (kind === 'filter') {
+          for (const p of doc.pages) p.filter = cur.filter;
+        } else if (kind === 'paper') {
+          for (const p of doc.pages) p.paper = cur.paper ?? 'auto';
+        }
+        try { await store.putDoc(doc); } catch (e) { console.warn(e); }
+        for (const p of doc.pages) scheduleReprocess(doc, p);
+        toast(t('batchRunning', { i: 0, n: doc.pages.length }));
+        await waitForReprocessIdle();
+        toast(t('batchDone', { n: doc.pages.length }));
+        if (state.view === 'editor' && state.doc === doc) refreshEditor();
+      }));
+    },
+  });
+}
+
+function syncSelectionUI(doc) {
+  const root = appRoot();
+  root.querySelectorAll('.thumbs-scroll .thumb[data-index]').forEach((el) => {
+    const i = Number(el.dataset.index);
+    el.classList.toggle('sel', state.selected.has(i));
+  });
+  const sc = root.querySelector('.select-bar .sel-count-txt');
+  if (sc) sc.textContent = state.selected.size ? t('selectedCount', { n: state.selected.size }) : t('selectAll');
+  root.querySelectorAll('.select-bar .sel-btn').forEach((b) => {
+    const act = b.dataset.act;
+    if (['editor-move-early', 'editor-move-late', 'editor-move-doc', 'editor-delete-selected'].includes(act)) b.disabled = !state.selected.size;
+  });
+}
+
+/** Pointer-based filmstrip drag reorder (mouse drag anytime; touch in Select mode). */
+function wireFilmstripDrag(root) {
+  if (root._filmDragWired) return;
+  root._filmDragWired = true;
+  root.addEventListener('dragstart', (e) => {
+    if (e.target.closest('.thumbs-scroll')) e.preventDefault();
+  });
+  let drag = null;
+  root.addEventListener('pointerdown', (e) => {
+    if (state.view !== 'editor' || !state.doc) return;
+    if (e.button !== undefined && e.button !== 0) return;
+    const thumb = e.target.closest('.thumbs-scroll .thumb[data-index]');
+    if (!thumb || thumb.classList.contains('thumb-add')) return;
+    const strip = thumb.closest('.thumbs-scroll');
+    // Touch users enter Select mode to drag-sort without fighting horizontal scroll.
+    if (e.pointerType !== 'mouse' && !state.selectMode) return;
+    drag = {
+      startIdx: Number(thumb.dataset.index),
+      startX: e.clientX, startY: e.clientY,
+      pointerId: e.pointerId, active: false, dropIndex: null, strip,
+    };
+  });
+  window.addEventListener('pointermove', (e) => {
+    if (!drag || e.pointerId !== drag.pointerId) return;
+    if (!drag.active) {
+      if (Math.hypot(e.clientX - drag.startX, e.clientY - drag.startY) < 8) return;
+      drag.active = true;
+      drag.strip.classList.add('drag-sorting');
+    }
+    e.preventDefault();
+    const doc = state.doc;
+    if (!doc) return;
+    const thumbs = Array.from(drag.strip.querySelectorAll('.thumb[data-index]'));
+    // Compute insertion slot before which to drop (0..n).
+    let slot = thumbs.length;
+    for (let i = 0; i < thumbs.length; i++) {
+      const r = thumbs[i].getBoundingClientRect();
+      if (e.clientX < r.left + r.width / 2) { slot = i; break; }
+    }
+    drag.dropIndex = slot;
+    thumbs.forEach((el, i) => {
+      el.classList.toggle('drop-before', i === slot);
+      el.classList.toggle('drop-end', false);
+    });
+  }, { passive: false });
+  const finish = async (e) => {
+    if (!drag || (e && e.pointerId !== undefined && e.pointerId !== drag.pointerId)) return;
+    const d = drag; drag = null;
+    if (d.strip) {
+      d.strip.classList.remove('drag-sorting');
+      d.strip.querySelectorAll('.drop-before, .drop-end').forEach((el) => el.classList.remove('drop-before', 'drop-end'));
+    }
+    if (!d.active || d.dropIndex == null || !state.doc) return;
+    const doc = state.doc;
+    const movingIndices = state.selectMode && state.selected.has(d.startIdx)
+      ? Array.from(state.selected) : [d.startIdx];
+    const activePageId = doc.pages[state.pageIndex] && doc.pages[state.pageIndex].id;
+    const prevOrder = doc.pages.map((p) => p.id).join(',');
+    const nextSel = movePagesTo(doc.pages, movingIndices, d.dropIndex);
+    if (doc.pages.map((p) => p.id).join(',') === prevOrder) return;
+    if (state.selectMode) state.selected = nextSel;
+    state.pageIndex = Math.max(0, doc.pages.findIndex((p) => p.id === activePageId));
+    try { await store.putDoc(doc); } catch (err) { console.warn(err); }
+    if (state.view === 'editor' && state.doc === doc) refreshEditor();
+  };
+  window.addEventListener('pointerup', finish);
+  window.addEventListener('pointercancel', () => {
+    if (!drag) return;
+    const s = drag.strip; drag = null;
+    if (s) { s.classList.remove('drag-sorting'); s.querySelectorAll('.drop-before').forEach((el) => el.classList.remove('drop-before')); }
+  });
 }
 
 function openAddPageSheet() {
@@ -1176,12 +1704,21 @@ async function renderCropRoute(docId, index, seq = state.routeSeq) {
   state.doc = doc;
   state.pageIndex = index;
   const page = doc.pages[index];
+  if (page.origRemoved) {
+    location.replace(`#/doc/${encodeURIComponent(docId)}`);
+    toast(t('origRemovedCrop'), { duration: 3200 });
+    return;
+  }
   let canvas = null;
   try {
     const orig = await store.getBlob(store.blobKey(doc.id, page.id, 'orig'));
     if (!orig) throw new Error('missing original');
-    const bmp = await decodeImage(orig);
-    canvas = drawToCanvas(bmp, page.srcW, page.srcH, 0);
+    // Cap crop preview canvas at 1800 px long edge (was full 4000×3000 = 48 MB).
+    // Corners are edited in this canvas's space and mapped back on apply.
+    const k = Math.min(1, 1800 / Math.max(page.srcW, page.srcH));
+    const tw = Math.max(32, Math.round(page.srcW * k)), th = Math.max(32, Math.round(page.srcH * k));
+    const bmp = await decodeImageScaled(orig, tw, th);
+    canvas = drawToCanvas(bmp, tw, th, 0);
     if (bmp.close) bmp.close();
   } catch (e) {
     console.warn('[crop] load failed', e);
@@ -1196,13 +1733,20 @@ async function renderCropRoute(docId, index, seq = state.routeSeq) {
     if (history.state && history.state.fromEditor) history.back();
     else { location.replace(`#/doc/${encodeURIComponent(docId)}`); }
   };
+  const kx = canvas.width / page.srcW, ky = canvas.height / page.srcH;
+  const initCorners = page.corners && page.corners.length === 4
+    ? page.corners.map((p) => ({ x: p.x * kx, y: p.y * ky }))
+    : fullQuad(canvas.width, canvas.height);
   state.crop = new CropEditor(host, {
     sourceCanvas: canvas,
-    corners: page.corners && page.corners.length === 4 ? page.corners : fullQuad(page.srcW, page.srcH),
+    corners: initCorners,
     autoDetected: !!page.detected,
     onCancel: () => leave(),
     onApply: async (corners) => {
-      page.corners = corners.map((p) => ({ x: Math.round(p.x), y: Math.round(p.y) }));
+      page.corners = corners.map((p) => ({
+        x: Math.max(0, Math.min(page.srcW, Math.round(p.x / kx))),
+        y: Math.max(0, Math.min(page.srcH, Math.round(p.y / ky))),
+      }));
       page.detected = true;
       page.autoCrop = true;
       page.cornersManual = true;
@@ -1326,6 +1870,10 @@ function openExportSheet() {
     mount: (sheetEl) => {
       const $ = (s) => sheetEl.querySelector(s);
       const segVal = (id) => { const b = $(`#${id} .seg-btn.on`); return b ? b.dataset.val : null; };
+      const langCodeFor = (v) => (v === 'en' ? 'eng' : v === 'zh' ? 'chi_sim' : 'chi_sim+eng');
+      const warmCurrentOcr = () => { if ($('#exp-ocr') && $('#exp-ocr').checked) prewarmOcr(langCodeFor($('#exp-ocr-lang').value)); };
+      warmCurrentOcr();
+      $('#exp-ocr-lang').addEventListener('change', warmCurrentOcr);
       const setupSeg = (id) => {
         const c = $(`#${id}`);
         if (!c) return;
@@ -1352,6 +1900,7 @@ function openExportSheet() {
         const on = $('#exp-ocr').checked;
         $('#exp-ocr-lang-field').hidden = !on;
         $('#exp-ocr-note').hidden = !on;
+        if (on) warmCurrentOcr();
       });
 
       const setBar = (f) => { $('#exp-bar').style.width = `${Math.round(Math.max(0, Math.min(1, f)) * 100)}%`; };
@@ -1378,9 +1927,17 @@ function openExportSheet() {
         });
         saveSettings();
         try {
-          // Never build a PDF from a page that is still being re-rendered in
-          // the background: let the reprocess queue settle first.
-          while (reprocessRunning) await new Promise((r) => setTimeout(r, 100));
+          // Never build a PDF from a page that is still unprocessed or being
+          // re-rendered in the background: finish remaining pages first
+          // (processPending runs in the background too and joins any live run).
+          setTxt(t('exportWaitProcess'));
+          setBar(0);
+          while (reprocessRunning || reprocessQueue.size) await new Promise((r) => setTimeout(r, 100));
+          await processPending(doc, {
+            onProgress: (st) => {
+              setTxt(t('exportWaitProcess') + ` ${st.done}/${Math.max(1, st.total)}`);
+            },
+          });
           const all = doc.pages.map((_, i) => i);
           let res;
           if (tab === 'pdf') {
@@ -1482,8 +2039,10 @@ function openExportSheet() {
 /* --------------------------------------------------------- settings sheet */
 
 function openSettingsSheet() {
+  const canCacheOcr = !androidBridge() && typeof caches !== 'undefined';
   openSheet({
     title: t('settings'),
+    className: 'sheet-settings',
     html: `
       <div class="field">
         <span class="field-label">${escapeHtml(t('setLanguage'))}</span>
@@ -1502,8 +2061,16 @@ function openSettingsSheet() {
       <div class="field">
         <span class="field-label">${escapeHtml(t('setStorage'))}</span>
         <p class="hint" id="set-usage">${escapeHtml(t('loading'))}</p>
+        <span class="field-label sub-label">${escapeHtml(t('docStorageTitle'))}</span>
+        <div class="doc-storage-list" id="doc-storage-list"><p class="hint">${escapeHtml(t('loading'))}</p></div>
         <button class="btn btn-danger-ghost btn-block" id="set-clear">${icon('trash', 18)}<span>${escapeHtml(t('setClearAll'))}</span></button>
       </div>
+      ${canCacheOcr ? `
+      <div class="field">
+        <span class="field-label">${escapeHtml(t('setOcrOffline'))}</span>
+        <p class="hint">${escapeHtml(t('setOcrOfflineSub'))}</p>
+        <button class="btn btn-secondary btn-block" id="set-ocr-offline">${icon('download', 18)}<span>${escapeHtml(t('ocrOfflineBtn'))}</span></button>
+      </div>` : ''}
       <div class="field about">
         <span class="field-label">${escapeHtml(t('setAbout'))}</span>
         <p class="hint">${escapeHtml(t('setAboutText'))}</p>
@@ -1511,6 +2078,40 @@ function openSettingsSheet() {
       </div>`,
     mount: (sheetEl, close) => {
       const $ = (s) => sheetEl.querySelector(s);
+      const refreshUsage = async () => {
+        const el = $('#set-usage');
+        if (!el) return;
+        try {
+          if (navigator.storage && navigator.storage.estimate) {
+            const est = await navigator.storage.estimate();
+            if (el.isConnected) el.textContent = t('setStorageUsage', { used: fmtBytes(est.usage || 0), quota: fmtBytes(est.quota || 0) });
+          } else if (el.isConnected) el.textContent = '—';
+        } catch { if (el.isConnected) el.textContent = '—'; }
+      };
+      const refreshDocStorage = async () => {
+        const box = $('#doc-storage-list');
+        if (!box) return;
+        const docs = await store.listDocs();
+        if (!box.isConnected) return;
+        if (!docs.length) { box.innerHTML = `<p class="hint">${escapeHtml(t('recentEmpty'))}</p>`; return; }
+        const rows = [];
+        for (const d of docs) {
+          const u = await docStorageUsage(d, store);
+          if (!box.isConnected) return;
+          rows.push(`
+            <div class="doc-storage-row" data-doc-row="${escapeHtml(d.id)}">
+              <div class="dsr-info">
+                <b>${escapeHtml(d.title || t('editorTitleDefault'))}</b>
+                <small>${escapeHtml(t('pageCount', { n: d.pages.length }))} · ${escapeHtml(fmtBytes(u.totalBytes))} (${escapeHtml(t('cleanOrigBtn'))} ${escapeHtml(fmtBytes(u.origBytes))})</small>
+              </div>
+              ${u.origCount > 0
+                ? `<button class="btn btn-secondary btn-xs dsr-clean" data-clean-doc="${escapeHtml(d.id)}" type="button">${escapeHtml(t('cleanOrigBtn'))}</button>`
+                : `<span class="dsr-cleaned">${escapeHtml(t('docOrigCleaned'))}</span>`}
+            </div>`);
+        }
+        box.innerHTML = rows.join('');
+      };
+
       $('#set-lang').addEventListener('click', (e) => {
         const b = e.target.closest('.seg-btn');
         if (!b) return;
@@ -1533,25 +2134,83 @@ function openSettingsSheet() {
           const docs = await store.listDocs();
           for (const d of docs) await store.deleteDoc(d.id);
         } catch (e) { console.warn(e); }
+        clearAllCaches();
         toast(t('cleared'));
         close();
         state.doc = null;
         goHome();
       });
-      (async () => {
-        const el = $('#set-usage');
-        if (!el) return;
-        try {
-          if (navigator.storage && navigator.storage.estimate) {
-            const est = await navigator.storage.estimate();
-            if (el.isConnected) {
-              el.textContent = t('setStorageUsage', { used: fmtBytes(est.usage || 0), quota: fmtBytes(est.quota || 0) });
-            }
-          } else if (el.isConnected) {
-            el.textContent = '—';
+      const storageBox = $('#doc-storage-list');
+      if (storageBox) {
+        storageBox.addEventListener('click', async (e) => {
+          const btn = e.target.closest('[data-clean-doc]');
+          if (!btn || btn.disabled) return;
+          const docId = btn.dataset.cleanDoc;
+          const d = await store.getDoc(docId);
+          if (!d) return;
+          const u = await docStorageUsage(d, store);
+          const ok = await confirmDialog({
+            title: t('cleanOrigTitle', { title: d.title || t('editorTitleDefault') }),
+            body: t('cleanOrigBody', { size: fmtBytes(u.origBytes) }),
+            confirmLabel: t('cleanOrigConfirm'), danger: true,
+          });
+          if (!ok) return;
+          btn.disabled = true;
+          // Make sure every page has a stored processed image before deleting originals.
+          await waitForReprocessIdle();
+          if (d.pages.some((p) => !p.outW || !p.processedAt)) await processPending(d);
+          const res = await clearDocOriginals(d, store, (p) => clearPageCache(d.id, p.id));
+          if (state.doc && state.doc.id === d.id) {
+            state.doc.pages.forEach((p) => { if (d.pages.some((dp) => dp.id === p.id && dp.origRemoved)) p.origRemoved = true; });
+            if (state.view === 'editor') refreshEditor();
           }
-        } catch { if (el.isConnected) el.textContent = '—'; }
-      })();
+          toast(t('cleanOrigDone', { size: fmtBytes(res.freedBytes) }));
+          refreshDocStorage();
+          refreshUsage();
+        });
+      }
+      const ocrBtn = $('#set-ocr-offline');
+      if (ocrBtn) {
+        const isCached = async () => {
+          const keys = await caches.keys();
+          const k = keys.find((x) => x.startsWith('doc-scanner-ocr-'));
+          if (!k) return false;
+          const c = await caches.open(k);
+          const probe = await c.match(new URL('vendor/tessdata/eng.traineddata.gz', location.href).href);
+          return !!probe;
+        };
+        isCached().then((yes) => {
+          if (yes && ocrBtn.isConnected) {
+            ocrBtn.innerHTML = `${icon('checkCircle', 18)}<span>${escapeHtml(t('ocrOfflineCachedShort'))}</span>`;
+          }
+        }).catch(() => {});
+        ocrBtn.addEventListener('click', async () => {
+          if (ocrBtn.dataset.busy === '1') return;
+          ocrBtn.dataset.busy = '1';
+          ocrBtn.disabled = true;
+          const span = ocrBtn.querySelector('span');
+          try {
+            for (let i = 0; i < OCR_OFFLINE_URLS.length; i++) {
+              const url = new URL(OCR_OFFLINE_URLS[i], location.href).href;
+              if (span) span.textContent = t('ocrOfflineProgress', { p: Math.round(((i + 0.5) / OCR_OFFLINE_URLS.length) * 100) });
+              const res = await fetch(url, { credentials: 'same-origin', cache: 'default' });
+              if (!res.ok) throw new Error(String(res.status));
+              await res.blob();
+            }
+            if (span) span.textContent = t('ocrOfflineCachedShort');
+            toast(t('ocrOfflineDone'));
+          } catch (err) {
+            console.warn('[ocr offline]', err);
+            ocrBtn.disabled = false;
+            if (span) span.textContent = t('ocrOfflineBtn');
+            toast(t('exportFailed', { msg: (err && err.message) || String(err) }));
+          } finally {
+            ocrBtn.dataset.busy = '0';
+          }
+        });
+      }
+      refreshUsage();
+      refreshDocStorage().catch((e) => console.warn('[doc storage]', e));
     },
   });
 }
@@ -1631,15 +2290,45 @@ async function onAppClick(e) {
   }
   if (act === 'doc-del') {
     const id = el.dataset.id;
-    const doc = state.docs.find((d) => d.id === id);
-    const ok = await confirmDialog({
-      title: t('deleteDocTitle'),
-      body: t('deleteDocBody', { title: (doc && doc.title) || t('editorTitleDefault') }),
-      confirmLabel: t('delete'), danger: true,
-    });
-    if (!ok) return;
-    try { await store.deleteDoc(id); } catch (e2) { console.warn(e2); }
-    handleRoute();
+    const doc = (await store.getDoc(id)) || state.docs.find((d) => d.id === id);
+    if (!doc) return;
+    doc.trashedAt = Date.now();
+    try { await store.putDoc(doc); } catch (e2) { console.warn(e2); }
+    state.docs = state.docs.filter((d) => d.id !== id);
+    if (state.view === 'home') { await renderHome(state.routeSeq); }
+    const token = Symbol('doc-undo');
+    undoTimers.set(token, setTimeout(async () => {
+      undoTimers.delete(token);
+      try { if (doc.trashedAt) await store.deleteDoc(doc.id); } catch (e2) { console.warn(e2); }
+    }, 6500));
+    toastAction(t('deletedDocToast'), t('undo'), async () => {
+      clearUndoTimer(token);
+      delete doc.trashedAt;
+      try {
+        await store.putDoc(doc);
+        if (state.view === 'home') await renderHome(state.routeSeq);
+      } catch (e2) { console.warn(e2); }
+    }, { duration: 6500 });
+    return;
+  }
+  if (act === 'doc-rename') {
+    const id = el.dataset.id;
+    const doc = state.docs.find((d) => d.id === id) || await store.getDoc(id);
+    if (!doc) return;
+    const v = await promptDialog({ title: t('rename'), value: doc.title || '', placeholder: t('editorTitleDefault'), confirmLabel: t('save') });
+    if (v && v !== doc.title) {
+      doc.title = v;
+      try { await store.putDoc(doc); } catch (e2) { console.warn(e2); }
+      const row = document.querySelector(`#app .doc-item[data-id="${CSS.escape(id)}"] .doc-name`);
+      if (row) row.textContent = v; else if (state.view === 'home') renderHome(state.routeSeq);
+    }
+    return;
+  }
+  if (act === 'home-search-clear') {
+    state.searchQuery = '';
+    const input = document.getElementById('home-search');
+    if (input) { input.value = ''; input.focus(); }
+    updateHomeResults();
     return;
   }
 
@@ -1648,7 +2337,7 @@ async function onAppClick(e) {
     const doc = state.doc;
     if (!doc) return;
     const page = doc.pages[state.pageIndex];
-    if (act === 'editor-back') { state.doc = null; goHome(); return; }
+    if (act === 'editor-back') { state.selectMode = false; state.selected = new Set(); state.doc = null; goHome(); return; }
     if (act === 'editor-export') { if (state.busy) return; openExportSheet(); return; }
     if (act === 'zoom-reset') { if (previewZoomReset) previewZoomReset(); return; }
     if (act === 'editor-rename') {
@@ -1662,9 +2351,59 @@ async function onAppClick(e) {
     }
     if (act === 'editor-select') {
       const i = parseInt(el.dataset.index, 10);
-      if (Number.isFinite(i) && i !== state.pageIndex && doc.pages[i]) {
+      if (!Number.isFinite(i) || !doc.pages[i]) return;
+      if (state.selectMode) {
+        if (state.selected.has(i)) state.selected.delete(i); else state.selected.add(i);
+        syncSelectionUI(doc);
+      } else if (i !== state.pageIndex) {
         state.pageIndex = i;
         refreshEditor();
+      }
+      return;
+    }
+    if (act === 'editor-select-mode') {
+      state.selectMode = !state.selectMode;
+      if (!state.selectMode) state.selected = new Set();
+      refreshEditor();
+      return;
+    }
+    if (act === 'editor-select-all') {
+      if (state.selected.size === doc.pages.length) state.selected = new Set();
+      else state.selected = new Set(doc.pages.map((_, i) => i));
+      syncSelectionUI(doc);
+      return;
+    }
+    if (act === 'editor-move-early' || act === 'editor-move-late') {
+      if (!state.selected.size) return;
+      const curId = doc.pages[state.pageIndex] && doc.pages[state.pageIndex].id;
+      state.selected = moveSelectedBy(doc.pages, state.selected, act === 'editor-move-early' ? -1 : 1);
+      state.pageIndex = Math.max(0, doc.pages.findIndex((p) => p.id === curId));
+      try { await store.putDoc(doc); } catch (e2) { console.warn(e2); }
+      refreshEditor();
+      return;
+    }
+    if (act === 'editor-move-doc') {
+      if (state.selected.size) openMoveToDocSheet(doc, Array.from(state.selected));
+      return;
+    }
+    if (act === 'editor-delete-selected') {
+      if (!state.selected.size) return;
+      const n = state.selected.size;
+      const ok = await confirmDialog({ title: `${t('editorDeletePage')}?`, body: t('deleteMultiBody', { n }), confirmLabel: t('delete'), danger: true });
+      if (!ok || state.doc !== doc) return;
+      await deletePagesWithUndo(doc, Array.from(state.selected));
+      return;
+    }
+    if (act === 'editor-batch') { openBatchSheet(doc); return; }
+    if (act === 'editor-dpi-boost') {
+      if (page.dpiBoost) {
+        page.dpiBoost = false;
+        reprocessCurrent();
+      } else {
+        const ok = await confirmDialog({ title: t('dpiBoostTitle'), body: t('dpiBoostBody'), confirmLabel: t('ok') });
+        if (!ok || state.doc !== doc) return;
+        page.dpiBoost = true;
+        reprocessCurrent();
       }
       return;
     }
@@ -1683,6 +2422,7 @@ async function onAppClick(e) {
       return;
     }
     if (act === 'editor-autocrop') {
+      if (page.origRemoved) { toast(t('origRemovedAutoCrop'), { duration: 3200 }); return; }
       const turnOn = !(page.autoCrop !== false);
       if (turnOn && (!page.corners || page.corners.length !== 4)) {
         // No corners stored yet: look for the page edges on the original now.
@@ -1734,6 +2474,7 @@ async function onAppClick(e) {
     }
     if (act === 'editor-delete') { await deleteCurrentPage(); return; }
     if (act === 'editor-crop') {
+      if (page.origRemoved) { toast(t('origRemovedCrop'), { duration: 3200 }); return; }
       try { history.pushState({ fromEditor: true }, '', `#/doc/${encodeURIComponent(doc.id)}/crop/${state.pageIndex}`); } catch { /* ignore */ }
       handleRoute();
       return;
@@ -1831,6 +2572,11 @@ function handleBack() {
     else goHome();
     return true;
   }
+  if (route.name === 'editor' && state.selectMode) {
+    state.selectMode = false; state.selected = new Set();
+    if (state.doc) refreshEditor();
+    return true;
+  }
   if (route.name === 'crop' && history.state && history.state.fromEditor) { history.back(); return true; }
   if (history.length > 1) {
     history.back();
@@ -1850,6 +2596,21 @@ function init() {
   bindGlobalInput();
   const root = appRoot();
   root.addEventListener('click', onAppClick);
+  wireFilmstripDrag(root);
+  purgeStaleTrash();
+  (async () => {
+    try {
+      state.storageMemory = !(await store.isPersistent());
+      if (state.storageMemory && !document.getElementById('memory-banner')) {
+        const b = document.createElement('div');
+        b.id = 'memory-banner';
+        b.className = 'memory-banner';
+        b.setAttribute('role', 'alert');
+        b.textContent = t('memoryStoreWarn');
+        document.body.appendChild(b);
+      }
+    } catch (e) { console.warn('[memory check]', e); }
+  })();
   window.addEventListener('hashchange', () => { handleRoute(); });
   window.addEventListener('popstate', () => {
     // Android WebView / browsers fire popstate on back; hashchange covers hash
@@ -1868,4 +2629,6 @@ window.__ds = {
   state,
   version: APP_VERSION,
   getLang,
+  store,
+  processPending,
 };

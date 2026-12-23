@@ -170,9 +170,16 @@ export function resizeGray(gray, w, h, newW, newH) {
   return out;
 }
 
+// Shared horizontal-pass scratch: blur3Gray is synchronous and writes every
+// entry of tmp before reading it, so reusing one growing Float32Array saves
+// ~25 MB of allocation per call on a 3000 px page (4 calls per sharpenScan).
+let _blur3Tmp = new Float32Array(0);
+
 /** Separable 3x3 binomial blur (1,2,1) for gray planes. */
 export function blur3Gray(gray, w, h, src = gray, dst = null) {
-  const tmp = new Float32Array(w * h);
+  const n = w * h;
+  if (_blur3Tmp.length < n) _blur3Tmp = new Float32Array(n);
+  const tmp = _blur3Tmp;
   const out = dst || new Uint8Array(w * h);
   // horizontal
   for (let y = 0; y < h; y++) {

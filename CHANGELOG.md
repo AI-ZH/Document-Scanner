@@ -2,6 +2,70 @@
 
 All notable changes to **Document Scanner** are documented here.
 
+## v2.9.0 — 2026-12-23
+
+Merged release combining the planned **v2.8.1** reliability/performance fixes with the
+**v2.9.0** experience batch. Android `versionCode` 17. Unit tests: 65 (was 56); E2E checks: 122 (was 98).
+
+### Fixed
+- **Garbled OCR on small/low-DPI pages.** `blobToCanvas` decoded the raw page size (e.g.
+  527×554 px, ~47 DPI) straight into Tesseract, producing broken recognition and corrupted
+  double-layer PDFs. OCR now targets a larger temporary canvas (`ocrTargetSize`: short side
+  ≥1300 px Standard / ≥1600 px High, ≤4× upscale, `createImageBitmap` scaled decode) without
+  enlarging the embedded page image. Because `recognize()` stores word boxes normalised by
+  the OCR canvas size, PDF text-layer alignment is unchanged — verified on the 527 px page
+  (`verify_pdf.py --align`: searchable "QUARTERLY / ARCHIVE", `center_hit` ≥ 0.6).
+- **Leaving the editor aborted background processing.** Batch processing stopped as soon as
+  `state.view !== 'editor'`, causing later exports to fail with "missing processed page".
+  Background processing is now keyed by `docId` (shared promise across callers, a floating
+  progress pill on any screen), per-page jobs are locked across queues, deleted pages or
+  deleted documents can never be "resurrected" by a late write-back, and export waits for
+  in-flight reprocessing and finishes pending pages first.
+- **Native image drag broke desktop thumbnail reordering.** The `<img>` inside a filmstrip
+  thumbnail started an HTML5 drag (`pointercancel`), cancelling custom drag-sort; images
+  are now non-draggable (`draggable="false"` + `dragstart` guard).
+- **Undoing a move-to-new-document left an empty document shell.** Empty target documents
+  are deleted on undo, and empty/trashed documents are hidden from lists; home now shows
+  the background-work indicator immediately after routing.
+
+### Performance & storage
+- **Fused two-scale sharpening** (`sharpenScan`): single RGB pass combining fine (3×3) and
+  wide unsharp bands instead of three grey conversions and three full-image passes.
+- **Shared scratch buffers**: `blur3Gray` reuses a module-level `Float32Array`; source
+  full-size rasters capped at 1 and warped rasters at 2 in the LRU cache, with all pixel
+  caches cleared on route change.
+- **Lower peak memory**: preview bitmaps decoded directly via `decodeImageScaled` to
+  ≤1600 px; manual crop editor canvas capped at 1800 px (coordinates still mapped back to
+  full-resolution `srcW`/`srcH`).
+- **Slim service-worker shell**: precache drops from 11.73 MB to ~0.55 MB (35 files, zero
+  `vendor/` binaries). OCR engine/models live in a versioned `doc-scanner-ocr-*` cache that
+  survives app-shell upgrades, cached runtime (`cache: 'default'`, no forced reloads on
+  every install), plus **Settings → Download offline OCR components**.
+- **IndexedDB unavailability banner**: if the store falls back to in-memory storage, a
+  persistent top banner warns that data is not saved across sessions.
+- **OCR worker pre-warming** on opening the export sheet or changing OCR language.
+
+### Experience
+- **Home search, rename & undoable delete**: instant search across titles and cached OCR
+  body text (with match tags and empty state), pencil-button inline rename, and delete
+  page / delete document without confirmation modals but with a 6.5 s **Undo** toast
+  (trashed docs purged on next launch).
+- **Multi-select, drag-sort & move between documents**: filmstrip drag reorder (mouse or
+  touch in Select mode), select-all, move selected earlier/later, move pages to another or
+  new document (undoable), Android Back exits select mode first, local selection updates
+  avoid re-rendering the preview.
+- **Batch actions**: apply rotation, current filter, or current paper size to all pages.
+- **Low-DPI badge & optional standard-size boost**: pages < 120 DPI show a badge; opt-in
+  upscales to a 200 DPI grid with explicit explanation that interpolation does not add
+  detail. A separate paper-style output size keeps aspect if paper is unlocked.
+- **Clean originals to reclaim space** (per document in Settings) with exact space stats;
+  after cleaning, viewing/export/OCR/filter changes/rotation still work from the stored
+  processed bitmap (no perspective/text-trim re-applied; only `deltaRot` since storage),
+  and re-crop is politely blocked with a toast. Bounds are documented: re-crop and auto
+  edge-detect need the original photo, and grayscale/B&W pages cannot regain colour.
+- **Manual crop aspect presets** (`Free / A4 / 1:1`) via `.ratio-chip` (Centroid-preserving
+  equi-ratio corner scaling, auto-detect/reset also keep the locked ratio).
+
 ## v2.8.0 — 2026-12-22
 
 "Sharper edges, faster frames, crisper scans" release: edge detection on hard real photos,

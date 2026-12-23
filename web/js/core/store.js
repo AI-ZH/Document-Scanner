@@ -97,22 +97,33 @@ class IdbBackend {
 }
 
 let backendPromise = null;
+let backendIsMemory = false;
 
 async function getBackend() {
   if (!backendPromise) {
     backendPromise = IdbBackend.open().catch((e) => {
       console.warn('[store] IndexedDB unavailable, using memory store:', e);
       return new MemoryBackend();
-    });
+    }).then((b) => { backendIsMemory = b instanceof MemoryBackend; return b; });
   }
   return backendPromise;
 }
 
 export const store = {
+  /** False when IndexedDB could not be opened and data only lives in RAM. */
+  async isPersistent() {
+    await getBackend();
+    return !backendIsMemory;
+  },
   async listDocs() {
     const b = await getBackend();
     const docs = await b.getAllDocs();
-    return docs.sort((a, b2) => (b2.updatedAt || 0) - (a.updatedAt || 0));
+    return docs.filter((d) => !d.trashedAt && d.pages && d.pages.length).sort((a, b2) => (b2.updatedAt || 0) - (a.updatedAt || 0));
+  },
+  async listTrashedDocs() {
+    const b = await getBackend();
+    const docs = await b.getAllDocs();
+    return docs.filter((d) => !!d.trashedAt);
   },
   async getDoc(id) {
     const b = await getBackend();

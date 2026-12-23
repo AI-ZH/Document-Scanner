@@ -20,6 +20,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import time
 import threading
 import zipfile
 
@@ -159,7 +160,7 @@ def main():
         page.goto(base, wait_until="load")
         page.wait_for_selector(".view-home h1", timeout=15000)
         check(page.inner_text("h1").strip() == "Document Scanner", "home renders in English")
-        check(page.evaluate("() => window.__ds.version") == "2.8.0", "app version is 2.8.0")
+        check(page.evaluate("() => window.__ds.version") == "2.9.0", "app version is 2.9.0")
         page.wait_for_timeout(500)
         ls = page.evaluate("""() => { const b = document.querySelector('.lang-switch'); if (!b) return null;
             const r = b.getBoundingClientRect(); const sub = document.querySelector('.brand-text p');
@@ -469,7 +470,7 @@ def main():
         print("  prefs pdf mediabox:", float(mb.width), float(mb.height), "| producer:", PdfReader(prefs_pdf).metadata.producer)
         check(abs(float(mb.width) - 595.28) < 1.5 and abs(float(mb.height) - 841.89) < 1.5, "remembered A4 option drives the exported PDF page size")
         meta_txt = (PdfReader(prefs_pdf).metadata.producer or "") + " | " + (PdfReader(prefs_pdf).metadata.creator or "")
-        check("2.8.0" in meta_txt, f"PDF metadata carries the real app version ({meta_txt})")
+        check("2.9.0" in meta_txt, f"PDF metadata carries the real app version ({meta_txt})")
         # restore defaults for the rest of the run
         page.evaluate("() => { window.__ds.state.settings.export = null; }")
         page.click(".sheet-close")
@@ -633,6 +634,286 @@ def main():
             page.wait_for_timeout(500)
             check(page.locator(".doc-item").count() == 2, "scanned document appears on home")
             shot(page, "home-scanned.png")
+
+        print("12. v2.9.0: background processing, low-res OCR upscale, SW shell cache")
+        page.goto(base, wait_until="load")
+        page.wait_for_selector(".view-home .doc-item", timeout=15000)
+        page.evaluate("() => { window.__ds.state.searchQuery = ''; }")
+
+        # 12a. SW precache contains only the small app shell (no vendor binaries)
+        sw_cache = page.evaluate("""async () => {
+            await navigator.serviceWorker.ready;
+            const keys = await caches.keys();
+            let shellBytes = 0, vendorInShell = 0, shellFiles = 0;
+            for (const k of keys) {
+                if (k.startsWith('doc-scanner-ocr-')) continue;
+                const c = await caches.open(k);
+                for (const req of await c.keys()) {
+                    shellFiles++;
+                    if (req.url.includes('/vendor/')) vendorInShell++;
+                    const r = await c.match(req);
+                    if (r) shellBytes += (await r.arrayBuffer()).byteLength;
+                }
+            }
+            return { shellFiles, shellMB: shellBytes / 1048576, vendorInShell };
+        }""")
+        print("  SW shell cache:", sw_cache)
+        check(sw_cache["vendorInShell"] == 0 and sw_cache["shellMB"] < 1.0,
+              f"SW precache is slim shell-only ({sw_cache['shellMB']:.2f} MB, {sw_cache['shellFiles']} files, 0 vendor binaries)")
+
+        def poll_until(js_expr, arg=None, timeout=90, step_ms=400):
+            end = time.time() + timeout
+            while time.time() < end:
+                if page.evaluate(js_expr, arg):
+                    return True
+                page.wait_for_timeout(step_ms)
+            return False
+
+        # 12b. Import 3 photos and leave the editor immediately: pages must still finish
+        page.click('[data-act="home-import"]')
+        page.set_input_files("#global-import", [f"{FIX}/photo_contract.jpg", f"{FIX}/photo_report.jpg", f"{FIX}/photo_receipt.jpg"])
+        page.wait_for_selector(".view-editor", timeout=30000)
+        bg_id = page.evaluate("() => window.__ds.state.doc.id")
+        page.click('[data-act="editor-back"]')
+        page.wait_for_selector(".view-home", timeout=10000)
+        ok_bg = poll_until("""async (docId) => {
+            const d = await window.__ds.store.getDoc(docId);
+            return !!(d && d.pages.length === 3 && d.pages.every(p => p.processedAt && p.outW));
+        }""", bg_id, timeout=150)
+        bg_pages = page.evaluate("""async (docId) => {
+            const d = await window.__ds.store.getDoc(docId);
+            return d.pages.map(p => ({ w: p.outW, h: p.outH, dpi: p.dpi }));
+        }""", bg_id)
+        print("  background pages after leaving editor:", bg_pages)
+        check(ok_bg and all(x["w"] > 0 for x in bg_pages), "leaving editor immediately does not abort batch processing (all 3 pages processed in background)")
+
+        # 12c. Low-resolution page OCR uses an upscaled canvas with aligned PDF text boxes
+        low_idx = min(range(len(bg_pages)), key=lambda i: bg_pages[i]["w"] * bg_pages[i]["h"])
+        low_res = page.evaluate("""async ({ docId, idx }) => {
+            const { exportPdf } = await import('./js/export/exporter.js');
+            const d = await window.__ds.store.getDoc(docId);
+            const res = await exportPdf({ doc: d, pageIndices: [idx], options: { ocr: true, ocrLang: 'both', pageSize: 'fit', quality: 'high' } });
+            window.__lastExport = res;
+            const txt = (d.pages[idx].ocrText && Object.values(d.pages[idx].ocrText)[0]) || '';
+            return { outW: d.pages[idx].outW, chars: txt.length, sample: txt.slice(0, 90), hasQ: /quarterly/i.test(txt), words: res.pages };
+        }""", {"docId": bg_id, "idx": low_idx})
+        print("  low-res OCR (upscaled canvas):", low_res)
+        check(low_res["outW"] < 900 and low_res["chars"] > 450 and low_res["hasQ"],
+              f"low-resolution page ({low_res['outW']} px) OCR produces full, clean text ({low_res['chars']} chars)")
+        low_pdf = os.path.join(OUT, "v290-lowres-ocr.pdf")
+        blob_to_file(page, low_pdf)
+        r_low = subprocess.run([sys.executable, os.path.join(ROOT, "tools", "verify_pdf.py"), low_pdf, json.dumps(["QUARTERLY", "ARCHIVE"]), "--align"], capture_output=True, text=True)
+        rep_low = json.loads(r_low.stdout)
+        hits_low = [h["term"] for p in rep_low.get("page_info", []) for h in p.get("hits", [])]
+        align_low = [p.get("text_align", {}).get("center_hit", 0) for p in rep_low.get("page_info", [])]
+        print("  low-res PDF verify:", {"hits": hits_low, "align": align_low, "ok": rep_low.get("ok")})
+        check(any("QUARTERLY" in h or "ARCHIVE" in h for h in hits_low) and align_low and align_low[0] >= 0.6,
+              "upscaled OCR canvas keeps searchable PDF text layer aligned with page image")
+
+        print("13. v2.9.0: search, rename, multi-select/reorder, move-to-doc undo, batch, low DPI")
+        # 13a. Home search matches OCR body text and shows match tag
+        page.evaluate("() => { location.hash = '#/'; }")
+        page.wait_for_selector("#home-search", timeout=10000)
+        # Make sure metadata carrying ocrText is persisted in store
+        page.fill("#home-search", "quarterly")
+        page.wait_for_timeout(250)
+        srch_items = page.locator(".doc-item").count()
+        srch_tags = page.locator(".match-tag").count()
+        check(srch_items >= 1 and srch_tags >= 1, f"home search finds document by OCR body text (items={srch_items}, match tags={srch_tags})")
+        page.fill("#home-search", "zzz-no-such-doc-123")
+        page.wait_for_timeout(200)
+        check(page.locator(".search-empty").count() == 1, "no-match search shows a clear empty state")
+        page.click('[data-act="home-search-clear"]')
+        page.wait_for_timeout(150)
+        check(page.locator(".doc-item").count() >= 3, "clearing search restores all documents")
+
+        # 13b. Home rename icon updates title without opening doc
+        page.locator(f'.doc-item[data-id="{bg_id}"] .doc-rename').click()
+        page.wait_for_selector(".dialog-input")
+        page.fill(".dialog-input", "季度档案合集")
+        page.click('.dialog [data-act="ok"]')
+        page.wait_for_timeout(250)
+        renamed = page.locator(f'.doc-item[data-id="{bg_id}"] .doc-name').inner_text()
+        check(renamed == "季度档案合集", f"home inline rename icon renames document ({renamed})")
+
+        # Open that doc via its card
+        page.locator(f'.doc-item[data-id="{bg_id}"] .doc-open').click()
+        page.wait_for_selector(".view-editor")
+        poll_until("() => window.__ds.state.doc && window.__ds.state.doc.pages.every(p => p.processedAt && p.outW)", timeout=90)
+
+        # 13c. Multi-select + move earlier/later
+        orig_order = page.evaluate("() => window.__ds.state.doc.pages.map(p => p.id)")
+        page.click('[data-act="editor-select-mode"]')
+        page.wait_for_selector(".select-bar")
+        page.locator('.thumb[data-index="0"]').click()
+        page.locator('.thumb[data-index="2"]').click()
+        sel_n = page.evaluate("() => window.__ds.state.selected.size")
+        page.click('[data-act="editor-move-late"]')
+        page.wait_for_timeout(200)
+        moved_order = page.evaluate("() => window.__ds.state.doc.pages.map(p => p.id)")
+        check(sel_n == 2 and moved_order != orig_order, f"multi-select picks {sel_n} pages and moves them later in order")
+        page.click('[data-act="editor-select-mode"]')  # exit select mode
+        page.wait_for_timeout(200)
+
+        # 13d. Mouse drag filmstrip thumbnail to reorder
+        before_drag = page.evaluate("() => window.__ds.state.doc.pages.map(p => p.id)")
+        boxes = page.evaluate("""() => [0, 1].map(i => { const r = document.querySelector(`.thumb[data-index="${i}"]`).getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })""")
+        page.mouse.move(boxes[0]["x"], boxes[0]["y"])
+        page.mouse.down()
+        page.mouse.move(boxes[1]["x"] + 40, boxes[1]["y"], steps=10)
+        page.mouse.up()
+        page.wait_for_timeout(400)
+        after_drag = page.evaluate("() => window.__ds.state.doc.pages.map(p => p.id)")
+        check(after_drag != before_drag and sorted(after_drag) == sorted(before_drag),
+              "dragging a filmstrip thumbnail reorders pages")
+
+        # 13e. Low-DPI warning badge + optional standard-size boost
+        small_idx = page.evaluate("() => { const ps = window.__ds.state.doc.pages; let best = 0; ps.forEach((p, i) => { if ((p.dpi || 999) < (ps[best].dpi || 999)) best = i; }); return best; }")
+        page.locator(f'.thumb[data-index="{small_idx}"]').click()
+        page.wait_for_timeout(300)
+        page.evaluate("() => { const p = window.__ds.state.doc.pages[window.__ds.state.pageIndex]; }")
+        has_dpi_badge = page.locator(".editor-meta .dpi-warn").count() >= 1
+        check(has_dpi_badge, "low-resolution page shows an amber low-DPI badge in editor meta")
+        prev_ts = page.evaluate("() => window.__ds.state.doc.pages[window.__ds.state.pageIndex].processedAt")
+        page.locator(".editor-meta .dpi-warn").click()
+        page.wait_for_selector('.dialog [data-act="ok"]')
+        page.click('.dialog [data-act="ok"]')
+        boost_ok = poll_until("""(prev) => {
+            const d = window.__ds.state.doc;
+            const p = d.pages.find(x => x.dpiBoost);
+            return !!(p && p.processedAt > prev && Math.max(p.outW, p.outH) >= 2300);
+        }""", prev_ts, timeout=60)
+        boosted_dims = page.evaluate("() => { const p = window.__ds.state.doc.pages.find(x => x.dpiBoost); return p ? [p.outW, p.outH, Math.round(p.dpi)] : null; }")
+        print("  boosted dims:", boosted_dims)
+        check(boost_ok and boosted_dims is not None, f"standard print-size boost upscales page to ~200 DPI grid ({boosted_dims})")
+        # Turn boost back off to keep later steps small
+        boost_pid = page.evaluate("() => { const p = window.__ds.state.doc.pages.find(x => x.dpiBoost); return p ? p.id : null; }")
+        prev_ts = page.evaluate("(id) => window.__ds.state.doc.pages.find(x => x.id === id).processedAt", boost_pid)
+        page.locator(".editor-meta .dpi-warn.boosted").click(timeout=15000)
+        unboost_ok = poll_until("""({ id, prev }) => {
+            const p = window.__ds.state.doc.pages.find(x => x.id === id);
+            return !!(p && !p.dpiBoost && p.processedAt > prev);
+        }""", {"id": boost_pid, "prev": prev_ts}, timeout=60)
+        check(unboost_ok, "tapping the boosted badge again turns boost off and restores page")
+
+        # 13f. Batch apply filter to all pages
+        page.evaluate("() => { window.__ds.state.doc.pages[0].filter = 'color'; window.__ds.state.doc.pages[window.__ds.state.pageIndex].filter = 'color'; }")
+        prev_max = page.evaluate("() => Math.max(...window.__ds.state.doc.pages.map(p => p.processedAt || 0))")
+        page.click('[data-act="editor-batch"]')
+        page.wait_for_selector('[data-batch="filter"]')
+        page.click('[data-batch="filter"]')
+        page.wait_for_selector('.dialog [data-act="ok"]')
+        page.click('.dialog [data-act="ok"]')
+        batch_ok = poll_until("""(prev) => {
+            const d = window.__ds.state.doc;
+            return d.pages.every(p => p.filter === 'color' && p.processedAt > prev) && !document.querySelector('.preview-progress.on');
+        }""", prev_max, timeout=150)
+        check(batch_ok, "batch 'apply current filter to all' reprocesses every page to the chosen filter")
+
+        # 13g. Move selected page to a new document, then Undo leaves no empty doc shell
+        n_docs_before = page.evaluate("async () => (await window.__ds.store.listDocs()).length")
+        n_pages_before = page.evaluate("() => window.__ds.state.doc.pages.length")
+        page.click('[data-act="editor-select-mode"]')
+        page.wait_for_selector(".select-bar")
+        page.locator('.thumb[data-index="0"]').click()
+        page.click('[data-act="editor-move-doc"]')
+        page.wait_for_selector('[data-target="new"]')
+        page.click('[data-target="new"]')
+        poll_until("(n) => window.__ds.state.doc && window.__ds.state.doc.pages.length === n - 1", n_pages_before, timeout=15)
+        moved_n = page.evaluate("() => window.__ds.state.doc.pages.length")
+        page.click(".toast-act-btn")  # Undo move
+        undo_move_ok = poll_until("""async ({ beforeDocs, beforePages }) => {
+            const ds = window.__ds;
+            const docs = await ds.store.listDocs();
+            const cur = await ds.store.getDoc(ds.state.doc.id);
+            return docs.length === beforeDocs && cur && cur.pages.length === beforePages && docs.every(d => d.pages.length > 0);
+        }""", {"beforeDocs": n_docs_before, "beforePages": n_pages_before}, timeout=15)
+        check(moved_n == n_pages_before - 1 and undo_move_ok,
+              "move-to-new-document works and Undo restores pages without leaving an empty document shell")
+
+        # 13h. Delete page immediately + Undo restores it at its position
+        before_del = page.evaluate("() => window.__ds.state.doc.pages.map(p => p.id)")
+        page.click('.act-chip[data-act="editor-delete"]')
+        page.wait_for_timeout(200)
+        mid_del_n = page.evaluate("() => window.__ds.state.doc.pages.length")
+        page.click(".toast-act-btn")
+        undo_del_ok = poll_until("""(prev) => {
+            const d = window.__ds.state.doc;
+            return d && d.pages.length === prev.length && d.pages.every((p, i) => p.id === prev[i]);
+        }""", before_del, timeout=10)
+        check(mid_del_n == n_pages_before - 1 and undo_del_ok, f"delete page (no modal) is undoable ({len(before_del)} -> {mid_del_n} -> {len(before_del)})")
+
+        # 13i. Manual crop uses <=1800px canvas and aspect ratio presets hold under drag
+        page.click('.act-chip[data-act="editor-crop"]')
+        page.wait_for_selector(".view-crop .crop-canvas", timeout=15000)
+        srcw_crop = page.evaluate("() => window.__ds.state.crop.srcW")
+        check(srcw_crop <= 1800, f"crop editor canvas is capped at 1800 px for low memory ({srcw_crop} px)")
+        page.click('.ratio-chip[data-ratio="square"]')
+        page.wait_for_timeout(120)
+        r_sq = page.evaluate("""() => { const q = window.__ds.state.crop.corners;
+            const w = Math.hypot(q[1].x-q[0].x, q[1].y-q[0].y), h = Math.hypot(q[3].x-q[0].x, q[3].y-q[0].y); return w / h; }""")
+        check(abs(r_sq - 1) < 0.02, f"manual crop ratio preset locks 1:1 (aspect={r_sq:.4f})")
+        page.click('.ratio-chip[data-ratio="a4"]')
+        page.wait_for_timeout(120)
+        r_a4 = page.evaluate("""() => { const q = window.__ds.state.crop.corners;
+            const w = Math.hypot(q[1].x-q[0].x, q[1].y-q[0].y), h = Math.hypot(q[3].x-q[0].x, q[3].y-q[0].y); return w / h; }""")
+        check(abs(r_a4 - (210 / 297)) < 0.02 or abs(r_a4 - (297 / 210)) < 0.02,
+              f"manual crop A4 ratio preset matches √2 ({r_a4:.4f})")
+        page.click(".crop-cancel")
+        page.wait_for_selector(".view-editor", timeout=15000)
+
+        # 13j. Settings per-doc storage cleanup of originals + offline OCR engine cache
+        page.click('[data-act="editor-back"]')
+        page.wait_for_selector(".view-home")
+        page.click('[data-act="home-settings"]')
+        page.wait_for_selector("#doc-storage-list .doc-storage-row", timeout=10000)
+        check(page.locator("#doc-storage-list .doc-storage-row").count() >= 2, "settings lists per-document storage footprint")
+
+        page.click("#set-ocr-offline")
+        offline_cached = poll_until("""async () => {
+            const keys = (await caches.keys()).filter(k => k.startsWith('doc-scanner-ocr-'));
+            for (const k of keys) {
+                const c = await caches.open(k);
+                const m = await c.match(new URL('vendor/tessdata/eng.traineddata.gz', location.href).href);
+                if (m) return true;
+            }
+            return false;
+        }""", timeout=60, step_ms=500)
+        shell_after = page.evaluate("""async () => {
+            const keys = (await caches.keys()).filter(k => k.startsWith('doc-scanner-') && !k.startsWith('doc-scanner-ocr-'));
+            let vendor = 0;
+            for (const k of keys) for (const r of await (await caches.open(k)).keys()) if (r.url.includes('/vendor/')) vendor++;
+            return vendor;
+        }""")
+        check(offline_cached and shell_after == 0, "offline OCR download caches models into dedicated long-lived cache, keeping shell cache slim")
+
+        # Clean originals on bg doc row
+        page.locator(f'[data-clean-doc="{bg_id}"]').click()
+        page.wait_for_selector('.dialog [data-act="ok"]')
+        page.click('.dialog [data-act="ok"]')
+        orig_cleaned = poll_until("""async (docId) => {
+            const d = await window.__ds.store.getDoc(docId);
+            if (!d || !d.pages.every(p => p.origRemoved)) return false;
+            for (const p of d.pages) {
+                if (await window.__ds.store.getBlob(window.__ds.store.blobKey(d.id, p.id, 'orig'))) return false;
+            }
+            return true;
+        }""", bg_id, timeout=60)
+        check(orig_cleaned, "per-document 'clean originals' deletes original blobs and flags pages (processed pages kept)")
+        page.click(".sheet-close")
+        page.wait_for_timeout(300)
+
+        # Open cleaned doc: crop is blocked with friendly toast, filter switch still works from proc
+        page.locator(f'.doc-item[data-id="{bg_id}"] .doc-open').click()
+        page.wait_for_selector(".view-editor")
+        page.click('.act-chip[data-act="editor-crop"]')
+        page.wait_for_timeout(400)
+        crop_blocked = page.locator(".view-editor").count() == 1 and page.locator(".view-crop").count() == 0
+        check(crop_blocked, "re-cropping a page whose original was cleaned is blocked gracefully (no crash)")
+        prev_ts2 = page.evaluate("() => window.__ds.state.doc.pages[0].processedAt")
+        page.click('.filter-chip[data-filter="auto"]')
+        refilter_ok = poll_until("(prev) => { const p = window.__ds.state.doc.pages[0]; return p.processedAt > prev && p.outW > 0; }", prev_ts2, timeout=60)
+        check(refilter_ok, "changing filter on an original-cleaned page still works via stored processed bitmap fallback")
 
         browser.close()
 

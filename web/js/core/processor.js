@@ -6,8 +6,10 @@
  * filter pass and one encode instead of decode + getImageData + detect + warp.
  */
 import { detectQuad } from '../cv/detect.js';
-import { processPage, fullQuad, isBilevelFilter } from '../cv/pipeline.js';
-import { warpPerspective, quadOutputSize, rotate90, orderCorners, clampQuad, quadAspect, matchPaper, paperSize } from '../cv/geometry.js';
+import { processPage, fullQuad, isBilevelFilter, dpiForRaster } from '../cv/pipeline.js';
+import { warpPerspective, quadOutputSize, rotate90, orderCorners, clampQuad, quadAspect, matchPaper, paperSize, paperOutputSize } from '../cv/geometry.js';
+import { resizeRaster } from '../cv/image.js';
+import { sharpenScan } from '../cv/enhance.js';
 import { store } from './store.js';
 import { uid, decodeImage, decodeImageScaled, rasterToCanvas } from './util.js';
 import { repairQuad } from './crop-decision.js';
@@ -20,14 +22,15 @@ export const PROC_MAX_SIDE = 3000;
 
 const SRC_CACHE = new Map();   // pageKey -> {key, raster}
 const WARP_CACHE = new Map();  // pageKey -> {key, raster}
-const CACHE_LIMIT = 2; // a 12 MP source raster is ~48 MB; two of them ≈ the old three at 3400 px
+const SRC_CACHE_LIMIT = 1;   // full-resolution source RGBA is 30–48 MB; keep only one
+const WARP_CACHE_LIMIT = 2;  // rectified working rasters are smaller and reused on filter taps
 
 function pageKey(docId, pageId) { return `${docId}:${pageId}`; }
 
-function touch(map, key, value) {
+function touch(map, key, value, limit) {
   map.delete(key);
   map.set(key, value);
-  while (map.size > CACHE_LIMIT) {
+  while (map.size > limit) {
     const oldest = map.keys().next().value;
     const rec = map.get(oldest);
     if (rec && rec.raster) rec.raster.data = null;
@@ -38,10 +41,19 @@ function touch(map, key, value) {
 /** Drop cached bitmaps for a page (call when it is deleted or replaced). */
 export function clearPageCache(docId, pageId) {
   const key = pageKey(docId, pageId);
-  const s = SRC_CACHE.get(key);
-  if (s && s.raster) s.raster.data = null;
-  SRC_CACHE.delete(key);
-  WARP_CACHE.delete(key);
+  for (const map of [SRC_CACHE, WARP_CACHE]) {
+    const rec = map.get(key);
+    if (rec && rec.raster) rec.raster.data = null;
+    map.delete(key);
+  }
+}
+
+/** Drop all cached source / rectified rasters (e.g. when leaving a document). */
+export function clearAllCaches() {
+  for (const map of [SRC_CACHE, WARP_CACHE]) {
+    for (const rec of map.values()) if (rec && rec.raster) rec.raster.data = null;
+    map.clear();
+  }
 }
 
 /** Draw an ImageBitmap-like source into a canvas (optionally scaling to maxSide). */
@@ -73,18 +85,22 @@ export function canvasToRaster(canvas) {
  */
 async function sourceRaster(doc, page) {
   const key = pageKey(doc.id, page.id);
-  const sig = `${page.srcW}x${page.srcH}`;
+  const fromProc = !!page.origRemoved;
+  const sig = fromProc
+    ? `proc:${page.processedAt || 0}:${page.outW || 0}x${page.outH || 0}`
+    : `orig:${page.srcW}x${page.srcH}`;
   const hit = SRC_CACHE.get(key);
-  if (hit && hit.key === sig) { touch(SRC_CACHE, key, hit); return hit.raster; }
-  const orig = await store.getBlob(store.blobKey(doc.id, page.id, 'orig'));
-  if (!orig) throw new Error('missing original image');
+  if (hit && hit.key === sig) { touch(SRC_CACHE, key, hit, SRC_CACHE_LIMIT); return { raster: hit.raster, fromProc }; }
+  const orig = await store.getBlob(store.blobKey(doc.id, page.id, fromProc ? 'proc' : 'orig'));
+  if (!orig) throw new Error(fromProc ? 'missing processed page' : 'missing original image');
   const bmp = await decodeImage(orig);
-  const canvas = drawToCanvas(bmp, page.srcW, page.srcH, 0);
+  const w = bmp.width || page.srcW, h = bmp.height || page.srcH;
+  const canvas = drawToCanvas(bmp, w, h, 0);
   if (bmp.close) bmp.close();
   const raster = canvasToRaster(canvas);
   canvas.width = 0; canvas.height = 0;
-  touch(SRC_CACHE, key, { key: sig, raster });
-  return raster;
+  touch(SRC_CACHE, key, { key: sig, raster }, SRC_CACHE_LIMIT);
+  return { raster, fromProc };
 }
 
 /**
@@ -131,9 +147,9 @@ function rectifiedRaster(doc, page, src, quad, maxSide, paperId = null) {
     ...q.map((p) => `${Math.round(p.x)},${Math.round(p.y)}`),
   ].join('|');
   const hit = WARP_CACHE.get(key);
-  if (hit && hit.key === sig) { touch(WARP_CACHE, key, hit); return hit.raster; }
+  if (hit && hit.key === sig) { touch(WARP_CACHE, key, hit, WARP_CACHE_LIMIT); return hit.raster; }
   const { raster } = warpAndRotate(src, page, q, maxSide, paperId);
-  touch(WARP_CACHE, key, { key: sig, raster });
+  touch(WARP_CACHE, key, { key: sig, raster }, WARP_CACHE_LIMIT);
   return raster;
 }
 
@@ -414,9 +430,9 @@ export async function previewThumb(raster, quad, page, srcW, srcH, maxSize = 148
  * @param {{onStage?:(stage:string)=>void, quality?:number, maxSide?:number}} [opts]
  */
 export async function processStoredPage(doc, page, opts = {}) {
-  const src = await sourceRaster(doc, page);
+  const { raster: src, fromProc } = await sourceRaster(doc, page);
 
-  let quad = page.autoCrop !== false && page.corners && page.corners.length === 4
+  let quad = !fromProc && page.autoCrop !== false && page.corners && page.corners.length === 4
     ? page.corners
     : null;
   if (quad) {
@@ -429,7 +445,7 @@ export async function processStoredPage(doc, page, opts = {}) {
       page.cropSuspect = true;
       page.cropGuardReasons = ['unrepairable-quad'];
     }
-  } else if (page.autoCrop !== false) {
+  } else if (!fromProc && page.autoCrop !== false) {
     // No crop available at all. A page that is already just paper (cropped by
     // another camera app) needs no prompt; anything else gets flagged so the
     // editor offers a one-tap fix.
@@ -440,27 +456,75 @@ export async function processStoredPage(doc, page, opts = {}) {
   }
 
   const maxSide = opts.maxSide ?? PROC_MAX_SIDE;
-  const paperId = resolvePaper(page, quad, page.srcW, page.srcH);
-  const base = rectifiedRaster(doc, page, src, quad, maxSide, paperId);
-  const raster = cloneRaster(base);
+  let paperId = null;
+  let res;
+  if (fromProc) {
+    // Original was cleaned to save space: re-filter the stored processed page
+    // (already cropped/straightened) instead of re-warping a missing original.
+    paperId = page.paper && page.paper !== 'auto' && page.paper !== 'none' && paperSize(page.paper) ? page.paper : null;
+    const deltaRot = (((page.rotation || 0) - (page.procRotation || 0)) % 4 + 4) % 4;
+    let work = deltaRot ? rotate90(src, deltaRot) : src;
+    const wLong = Math.max(work.width, work.height);
+    if (wLong > maxSide) {
+      const k = maxSide / wLong;
+      work = resizeRaster(work, Math.round(work.width * k), Math.round(work.height * k));
+    }
+    const raster = cloneRaster(work);
+    res = await processPage(raster, {
+      quad: null, rectified: true, rotation: 0,
+      filter: page.filter || 'auto',
+      trimBorder: false,
+      autoDeskew: false,
+      textCrop: false,
+      paper: paperId || 'none',
+    }, (stage) => { if (opts.onStage) opts.onStage(stage); });
+    page.cropped = !!page.corners;
+  } else {
+    paperId = resolvePaper(page, quad, page.srcW, page.srcH);
+    const base = rectifiedRaster(doc, page, src, quad, maxSide, paperId);
+    const raster = cloneRaster(base);
+    res = await processPage(raster, {
+      quad: null,               // already rectified above
+      rectified: true,
+      rotation: 0,
+      filter: page.filter || 'auto',
+      trimBorder: page.trimBorder !== false,
+      autoDeskew: page.autoDeskew !== false,
+      textCrop: page.textCrop !== false,
+      paper: paperId || 'none',
+    }, (stage) => { if (opts.onStage) opts.onStage(stage); });
+  }
 
-  const res = await processPage(raster, {
-    quad: null,               // already rectified above
-    rectified: true,
-    rotation: 0,
-    filter: page.filter || 'auto',
-    trimBorder: page.trimBorder !== false,
-    autoDeskew: page.autoDeskew !== false,
-    textCrop: page.textCrop !== false,
-    paper: paperId || 'none',
-  }, (stage) => { if (opts.onStage) opts.onStage(stage); });
+  // Optional "standard print size" boost: upscale small pages to the 200 DPI
+  // A4 long edge (2339 px) with bilinear resampling + light sharpening. This
+  // does not invent detail — it makes small pages print at the standard grid.
+  if (page.dpiBoost) {
+    const targetLong = 2339;
+    const curLong = Math.max(res.raster.width, res.raster.height);
+    if (curLong < targetLong) {
+      let tw, th;
+      if (paperId) {
+        const sz = paperOutputSize(paperId, targetLong, res.raster.width > res.raster.height);
+        tw = sz.width; th = sz.height;
+      } else {
+        const k = targetLong / curLong;
+        tw = Math.max(2, Math.round(res.raster.width * k));
+        th = Math.max(2, Math.round(res.raster.height * k));
+      }
+      const up = resizeRaster(res.raster, tw, th);
+      sharpenScan(up, { fine: 0.45, fineThr: 2, wide: 0.2, wideThr: 8 });
+      res.raster.data = null;
+      res.raster = up;
+    }
+  }
+  res.dpi = dpiForRaster(res.raster, paperId);
+  page.procRotation = page.rotation || 0;
 
   // Hand the fresh bitmap to the caller before encoding: the editor can show
   // the result immediately instead of waiting for JPEG + IndexedDB + decode.
   if (opts.onRaster) { try { opts.onRaster(res.raster); } catch (e) { /* display only */ } }
 
-  // release big buffers early
-  raster.data = null;
+  // block-scoped working buffers are released on return; result raster is encoded below
   const bilevel = isBilevelFilter(page.filter);
   const blob = await rasterToBlob(res.raster, bilevel, opts.quality ?? (bilevel ? 1 : 0.92));
   page.outW = res.raster.width;
@@ -475,6 +539,7 @@ export async function processStoredPage(doc, page, opts = {}) {
   page.thumb = rasterToThumb(res.raster, 148);
   page.processedAt = Date.now();
   page.ocrLangs = [];
+  delete page.ocrText;
   page.bytes = blob.size;
   page._type = blob.type;
   res.raster.data = null;
@@ -495,8 +560,8 @@ export async function processStoredPage(doc, page, opts = {}) {
  * real result.
  */
 export async function processStoredPageQuick(doc, page, { maxSide = 760, onRaster } = {}) {
-  const orig = await store.getBlob(store.blobKey(doc.id, page.id, 'orig'));
-  if (!orig) throw new Error('missing original image');
+  const orig = page.origRemoved ? null : await store.getBlob(store.blobKey(doc.id, page.id, 'orig'));
+  if (!orig) return; // original cleaned or unavailable: caller runs full pass
   const k = Math.min(1, 1100 / Math.max(page.srcW, page.srcH));
   const dw = Math.max(8, Math.round(page.srcW * k));
   const dh = Math.max(8, Math.round(page.srcH * k));

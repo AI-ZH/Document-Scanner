@@ -6,14 +6,17 @@ import { PdfBuilder, A4 } from './pdf-writer.js';
 import { buildZip } from './zip.js';
 import { recognize } from './ocr.js';
 import { store } from '../core/store.js';
-import { decodeImage, sanitizeFilename } from '../core/util.js';
+import { decodeImage, decodeImageScaled, imageDimensions, sanitizeFilename } from '../core/util.js';
+import { ocrTargetSize } from '../core/organizer.js';
 import { APP_VERSION } from '../core/version.js';
 
 export const PAGE_SIZES = { fit: null, a4: A4, letter: { width: 612, height: 792 } };
 export const OCR_LANGS = { both: 'chi_sim+eng', en: 'eng', zh: 'chi_sim' };
 const QUALITY = {
-  std: { ocrMax: 1400, jpegQ: 0.78 },
-  high: { ocrMax: 2000, jpegQ: 0.93 },
+  // ocrMin keeps small cropped pages legible to Tesseract's LSTM (pages of a
+  // few hundred pixels were producing garbled text and missing 2/3 of words).
+  std: { ocrMax: 1400, ocrMin: 1300, jpegQ: 0.78 },
+  high: { ocrMax: 2000, ocrMin: 1600, jpegQ: 0.93 },
 };
 
 function canvasFromBitmap(bmp, w, h) {
@@ -26,12 +29,18 @@ function canvasFromBitmap(bmp, w, h) {
   return c;
 }
 
-async function blobToCanvas(blob, maxSide = 0) {
-  const bmp = await decodeImage(blob);
-  let w = bmp.width, h = bmp.height;
-  if (maxSide && Math.max(w, h) > maxSide) {
-    const k = maxSide / Math.max(w, h);
-    w = Math.round(w * k); h = Math.round(h * k);
+async function blobToCanvas(blob, maxSide = 0, minSide = 0) {
+  const dim = await imageDimensions(blob);
+  let w, h, bmp;
+  if (dim && dim.width > 0) {
+    const sz = ocrTargetSize(dim.width, dim.height, maxSide, minSide);
+    w = sz.width; h = sz.height;
+    // Decode straight to target size where supported (no full-res bitmap).
+    bmp = await decodeImageScaled(blob, w, h);
+  } else {
+    bmp = await decodeImage(blob);
+    const sz = ocrTargetSize(bmp.width, bmp.height, maxSide, minSide);
+    w = sz.width; h = sz.height;
   }
   const canvas = canvasFromBitmap(bmp, w, h);
   if (bmp.close) bmp.close();
@@ -64,7 +73,7 @@ async function preparePageImage(docId, page, quality) {
     return {
       image: { kind: 'gray', bytes: gray, width: w, height: h },
       width: w, height: h,
-      ocrSource: () => blobToCanvas(blob, quality.ocrMax),
+      ocrSource: () => blobToCanvas(blob, quality.ocrMax, quality.ocrMin),
     };
   }
 
@@ -74,7 +83,7 @@ async function preparePageImage(docId, page, quality) {
     return {
       image: { kind: 'jpeg', bytes, width: page.outW, height: page.outH },
       width: page.outW, height: page.outH,
-      ocrSource: () => blobToCanvas(blob, quality.ocrMax),
+      ocrSource: () => blobToCanvas(blob, quality.ocrMax, quality.ocrMin),
     };
   }
   // Standard quality: re-encode smaller JPEG
@@ -86,7 +95,7 @@ async function preparePageImage(docId, page, quality) {
   return {
     image: { kind: 'jpeg', bytes, width: w, height: h },
     width: w, height: h,
-    ocrSource: () => blobToCanvas(reencoded, quality.ocrMax),
+    ocrSource: () => blobToCanvas(reencoded, quality.ocrMax, quality.ocrMin),
   };
 }
 
@@ -137,8 +146,12 @@ export async function exportPdf({ doc, pageIndices, options, onProgress }) {
         await store.putBlob(key, new Blob([JSON.stringify(cached)], { type: 'application/json' }));
         if (!Array.isArray(page.ocrLangs)) page.ocrLangs = [];
         page.ocrLangs.push(lang);
-        await store.putDoc(doc);
       }
+      // Keep plain text on the page record so the home search box can find
+      // documents by OCR content without re-running recognition.
+      if (!page.ocrText || typeof page.ocrText !== 'object') page.ocrText = {};
+      page.ocrText[lang] = String(cached.text || '').slice(0, 20000);
+      await store.putDoc(doc);
       textItems = cached.words || [];
       ocrPages++;
     }
