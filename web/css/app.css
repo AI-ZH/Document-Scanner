@@ -939,9 +939,14 @@ h1, h2, h3, h4, p { margin: 0; }
 }
 .tool-chip:active { background: var(--bg-soft); }
 .select-bar {
-  display: flex; align-items: center; gap: 5px; padding: 0 10px 8px; overflow-x: auto;
+  display: flex; align-items: center; gap: 5px; padding: 0 10px 6px; overflow-x: auto;
   scrollbar-width: none;
 }
+.thumbs-hint {
+  padding: 0 14px 5px; font-size: 11.5px; line-height: 1.45; color: var(--text-3);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.thumbs-hint b { color: var(--brand); font-weight: 700; }
 .select-bar::-webkit-scrollbar { display: none; }
 .sel-btn {
   flex-shrink: 0; display: inline-flex; align-items: center; gap: 4px;
@@ -951,7 +956,11 @@ h1, h2, h3, h4, p { margin: 0; }
 .sel-btn.on, .sel-btn.sel-count { background: var(--brand-soft); border-color: rgba(37,99,235,0.28); color: var(--brand); }
 .sel-btn.danger { color: var(--danger); }
 .sel-btn:disabled { opacity: 0.42; cursor: default; }
-.thumbs-scroll.in-select { touch-action: none; user-select: none; -webkit-user-select: none; }
+/* Select mode keeps horizontal swiping so long films can be scrolled to any
+   page; a long-press (JS) starts drag-sorting instead of blocking scroll. */
+.thumbs-scroll.in-select { touch-action: pan-x; user-select: none; -webkit-user-select: none; }
+.thumbs-scroll.in-select.drag-sorting { touch-action: none; }
+.thumbs-scroll { overscroll-behavior-x: contain; }
 .thumb.sel { border-color: var(--brand); background: var(--brand-soft); }
 .thumb.sel img { opacity: 0.55; }
 .thumb-check {
@@ -1008,3 +1017,10 @@ h1, h2, h3, h4, p { margin: 0; }
   background: #b45309; color: #fff; font-size: 12.5px; font-weight: 600; line-height: 1.45;
   padding: calc(var(--safe-top) + 8px) 14px 8px; text-align: center; box-shadow: var(--shadow-md);
 }
+
+/* Batch sheet: scrollable grouped list (rotate / crop / other) */
+.sheet-batch .sheet-body { padding-bottom: calc(var(--safe-bottom) + 10px); }
+.batch-sheet-body { display: flex; flex-direction: column; gap: 14px; padding: 2px 1px; }
+.batch-section { display: flex; flex-direction: column; gap: 8px; }
+.batch-section .option-row { padding: 11px 12px; }
+.batch-section .option-row small { display: block; }

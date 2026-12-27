@@ -23,8 +23,8 @@ android {
         applicationId 'com.aizh.documentscanner'
         minSdk 29
         targetSdk 34
-        versionCode 18
-        versionName '2.9.1'
+        versionCode 19
+        versionName '2.10.0'
         resourceConfigurations += ['en', 'zh']
     }
 

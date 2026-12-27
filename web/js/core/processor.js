@@ -13,6 +13,7 @@ import { sharpenScan } from '../cv/enhance.js';
 import { store } from './store.js';
 import { uid, decodeImage, decodeImageScaled, rasterToCanvas } from './util.js';
 import { repairQuad } from './crop-decision.js';
+import { detectOrientation } from '../cv/orient.js';
 
 export const MAX_SOURCE_SIDE = 4096; // stored original resolution cap (fits a 12 MP 4000×3000 still untouched)
 /** Long side used for the on-screen / stored page bitmap. */
@@ -286,6 +287,7 @@ function borderPaperRatio(canvas) {
 /** Create a new page record for a doc from a raw photo blob. */
 export async function createPageFromPhoto(blob, {
   filter = 'auto', autoDeskew = true, trimBorder = true, autoCrop = true, textCrop = true, paper = 'auto',
+  autoOrient = true,
 } = {}) {
   const src = await normalizeSourceBlob(blob);
   const page = {
@@ -331,9 +333,77 @@ export async function createPageFromPhoto(blob, {
       else page.cropGuardReasons = ['frame-is-paper'];
     }
   }
+  // Automatic page orientation: detect sideways / upside-down pages on the
+  // tiny preview and bake the quarter turns into `rotation` (tracked in
+  // `autoTurns` so turning the switch off can restore the original view).
+  page.autoOrient = autoOrient !== false;
+  page.autoTurns = 0;
+  const orientable = !!(src.preview && ((page.corners && page.corners.length === 4) || (page.autoCrop !== false && page.fullPageLikely)));
+  if (page.autoOrient && orientable) {
+    try {
+      const ori = detectPageOrientation(page, src.preview);
+      page.orientConfidence = Math.round((ori.confidence || 0) * 100) / 100;
+      if (ori.turns) {
+        page.rotation = ori.turns;
+        page.autoTurns = ori.turns;
+      }
+    } catch (e) { page.orientConfidence = 0; }
+  }
   page._sourceBlob = src.blob; // transient, persisted by the caller
   page._previewRaster = src.preview || null; // transient: tiny cropped thumbnail at capture time
   return page;
+}
+
+/** Rectified preview raster of `page` from a small preview raster (for orientation detection). */
+function rectifiedPreview(preview, page, maxSide = 640) {
+  const kx = preview.width / page.srcW, ky = preview.height / page.srcH;
+  const q = page.autoCrop !== false && page.corners && page.corners.length === 4
+    ? clampQuad(orderCorners(page.corners.map((p) => ({ x: p.x * kx, y: p.y * ky }))), preview.width, preview.height)
+    : fullQuad(preview.width, preview.height);
+  const size = quadOutputSize(q, maxSide, preview.width, preview.height, null);
+  let r = warpPerspective(preview, q, size.width, size.height);
+  const rot = (((page.rotation || 0) % 4) + 4) % 4;
+  if (rot) r = rotate90(r, rot);
+  return r;
+}
+
+/**
+ * Detect how many clockwise quarter turns `page` needs to be upright,
+ * relative to its *current* rotation. Uses the small preview raster when the
+ * caller has one (capture path).
+ */
+export function detectPageOrientation(page, previewRaster) {
+  if (!previewRaster || !(page.srcW > 0) || !(page.srcH > 0)) return { turns: 0, confidence: 0 };
+  const r = rectifiedPreview(previewRaster, page, 640);
+  try { return detectOrientation(r); } finally { r.data = null; }
+}
+
+/**
+ * Re-run orientation detection for an already stored page (decodes a small
+ * 760 px copy of the original). Returns null when the original was cleaned.
+ */
+export async function detectStoredPageOrientation(doc, page) {
+  if (!page || page.origRemoved) return null;
+  const orig = await store.getBlob(store.blobKey(doc.id, page.id, 'orig'));
+  if (!orig) return null;
+  const k = Math.min(1, 760 / Math.max(page.srcW, page.srcH));
+  const dw = Math.max(32, Math.round(page.srcW * k)), dh = Math.max(32, Math.round(page.srcH * k));
+  const bmp = await decodeImageScaled(orig, dw, dh);
+  const bw = bmp.width || dw, bh = bmp.height || dh;
+  const canvas = drawToCanvas(bmp, bw, bh, 0);
+  if (bmp.close) bmp.close();
+  const preview = canvasToRaster(canvas);
+  canvas.width = 0; canvas.height = 0;
+  const probe = {
+    ...page,
+    srcW: bw, srcH: bh,
+    corners: page.corners && page.corners.length === 4
+      ? page.corners.map((p) => ({ x: p.x * (bw / page.srcW), y: p.y * (bh / page.srcH) }))
+      : page.corners,
+  };
+  const r = rectifiedPreview(preview, probe, 640);
+  preview.data = null;
+  try { return detectOrientation(r); } finally { r.data = null; }
 }
 
 /**

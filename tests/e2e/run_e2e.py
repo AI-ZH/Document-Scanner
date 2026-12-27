@@ -160,7 +160,7 @@ def main():
         page.goto(base, wait_until="load")
         page.wait_for_selector(".view-home h1", timeout=15000)
         check(page.inner_text("h1").strip() == "Document Scanner", "home renders in English")
-        check(page.evaluate("() => window.__ds.version") == "2.9.1", "app version is 2.9.1")
+        check(page.evaluate("() => window.__ds.version") == "2.10.0", "app version is 2.10.0")
         page.wait_for_timeout(500)
         ls = page.evaluate("""() => { const b = document.querySelector('.lang-switch'); if (!b) return null;
             const r = b.getBoundingClientRect(); const sub = document.querySelector('.brand-text p');
@@ -470,7 +470,7 @@ def main():
         print("  prefs pdf mediabox:", float(mb.width), float(mb.height), "| producer:", PdfReader(prefs_pdf).metadata.producer)
         check(abs(float(mb.width) - 595.28) < 1.5 and abs(float(mb.height) - 841.89) < 1.5, "remembered A4 option drives the exported PDF page size")
         meta_txt = (PdfReader(prefs_pdf).metadata.producer or "") + " | " + (PdfReader(prefs_pdf).metadata.creator or "")
-        check("2.9.1" in meta_txt, f"PDF metadata carries the real app version ({meta_txt})")
+        check("2.10.0" in meta_txt, f"PDF metadata carries the real app version ({meta_txt})")
         # restore defaults for the rest of the run
         page.evaluate("() => { window.__ds.state.settings.export = null; }")
         page.click(".sheet-close")
@@ -921,6 +921,234 @@ def main():
         page.click('.filter-chip[data-filter="auto"]')
         refilter_ok = poll_until("(prev) => { const p = window.__ds.state.doc.pages[0]; return p.processedAt > prev && p.outW > 0; }", prev_ts2, timeout=60)
         check(refilter_ok, "changing filter on an original-cleaned page still works via stored processed bitmap fallback")
+
+        # ------------------------------------------------------------------
+        print("14. v2.10.0: auto orientation, selected-page batch ops, select-mode filmstrip scroll + long-press")
+        from PIL import Image
+        rot90 = os.path.join(tmp, "page_cn_cw90.png")
+        Image.open(os.path.join(FIX, "page_cn.png")).rotate(-90, expand=True).save(rot90)
+        rot180 = os.path.join(tmp, "page_cn_cw180.png")
+        Image.open(os.path.join(FIX, "page_cn.png")).rotate(180, expand=True).save(rot180)
+
+        # 14a. Auto-orient on import: a sideways page comes out upright, and the per-page switch can undo/redo it
+        page.evaluate("() => { location.hash = '#/'; }")
+        page.wait_for_selector("#home-search", timeout=10000)
+        page.click('[data-act="home-import"]')
+        page.set_input_files("#global-import", [rot90])
+        page.wait_for_selector(".view-editor", timeout=30000)
+        ori_ready = poll_until("""() => { const s = window.__ds.state; const d = s.doc;
+            return !!(d && d.pages.length === 1 && d.pages[0].processedAt && d.pages[0].outW>0 && !document.querySelector('.preview-busy:not([hidden])')); }""", timeout=90)
+        ori1 = page.evaluate("""() => { const p = window.__ds.state.doc.pages[0];
+            return {rot: p.rotation||0, auto: p.autoOrient, autoTurns: p.autoTurns||0, w: p.outW, h: p.outH, conf: p.orientConfidence}; }""")
+        print("  auto-orient on cw90 import:", ori1)
+        check(ori_ready and ori1["auto"] is True and ori1["rot"] == 3 and ori1["autoTurns"] == 3 and ori1["h"] > ori1["w"],
+              f"importing a sideways (90° cw) page auto-rotates it upright (rotation={ori1['rot']}, out {ori1['w']}x{ori1['h']})")
+        check(page.evaluate("() => { const b = document.querySelector('[data-act=\"editor-autoorient\"]'); return !!b && b.classList.contains('on'); }"),
+              "editor shows the auto-orient chip in its ON state")
+        prev_ts = page.evaluate("() => window.__ds.state.doc.pages[0].processedAt")
+        page.click('[data-act="editor-autoorient"]')
+        off_ok = poll_until("""(prev) => { const p = window.__ds.state.doc.pages[0];
+            return p.processedAt > prev && p.autoOrient === false && (p.rotation||0) === 0 && p.outW > p.outH && !document.querySelector('.preview-busy:not([hidden])'); }""", prev_ts, timeout=60)
+        off_info = page.evaluate("() => { const p = window.__ds.state.doc.pages[0]; return {w:p.outW, h:p.outH, rot:p.rotation||0, busy: !!document.querySelector('.preview-busy:not([hidden])')}; }")
+        print("  after switch off:", off_info)
+        check(off_ok, f"switching auto-orient OFF restores the original sideways orientation ({off_info})")
+        prev_ts = page.evaluate("() => window.__ds.state.doc.pages[0].processedAt")
+        page.click('[data-act="editor-autoorient"]')
+        on_ok = poll_until("""(prev) => { const p = window.__ds.state.doc.pages[0];
+            return p.processedAt > prev && p.autoOrient === true && (p.rotation||0) === 3 && p.outH > p.outW && !document.querySelector('.preview-busy:not([hidden])'); }""", prev_ts, timeout=60)
+        check(on_ok, "switching auto-orient back ON re-detects the sideways page and turns it upright again")
+
+        # Settings switch: present, on by default; when off, a sideways import is left as-is
+        page.click('[data-act="editor-back"]')
+        page.wait_for_selector("#home-search", timeout=10000)
+        page.click('[data-act="home-settings"]')
+        page.wait_for_selector("#set-auto-orient", timeout=5000)
+        check(page.is_checked("#set-auto-orient"), "settings sheet exposes the auto-orientation switch and it is ON by default")
+        page.uncheck("#set-auto-orient")
+        page.click(".sheet-close")
+        page.wait_for_timeout(350)
+        page.click('[data-act="home-import"]')
+        page.set_input_files("#global-import", [rot180])
+        page.wait_for_selector(".view-editor", timeout=30000)
+        skip_ready = poll_until("""() => { const s = window.__ds.state; const d = s.doc;
+            return !!(d && d.pages.length === 1 && d.pages[0].processedAt && d.pages[0].outW>0) && !document.querySelector('.preview-busy:not([hidden])'); }""", timeout=90)
+        skip_info = page.evaluate("""() => { const p = window.__ds.state.doc.pages[0];
+            return {rot:p.rotation||0, auto:p.autoOrient, w:p.outW, h:p.outH}; }""")
+        print("  import with setting OFF (180° image):", skip_info)
+        check(skip_ready and skip_info["auto"] is False and skip_info["rot"] == 0,
+              f"with the auto-orient setting OFF, import keeps the page as shot ({skip_info})")
+        # Re-enable the setting for subsequent steps and confirm a 180° page is corrected
+        page.click('[data-act="editor-back"]')
+        page.wait_for_selector("#home-search", timeout=10000)
+        page.click('[data-act="home-settings"]')
+        page.wait_for_selector("#set-auto-orient", timeout=5000)
+        page.check("#set-auto-orient")
+        page.click(".sheet-close")
+        page.wait_for_timeout(350)
+        page.click('[data-act="home-import"]')
+        page.set_input_files("#global-import", [rot180])
+        page.wait_for_selector(".view-editor", timeout=30000)
+        o180 = poll_until("""() => { const s = window.__ds.state; const d = s.doc;
+            if (!(d && d.pages.length === 1 && d.pages[0].processedAt && d.pages[0].outW>0)) return false;
+            const p = d.pages[0]; return (p.rotation||0) === 2 && p.autoOrient === true && p.autoTurns === 2; }""", timeout=90)
+        check(o180, "importing an upside-down (180°) page auto-rotates it 2 quarter-turns upright")
+
+        # 14b. Batch ops on selected pages vs all pages
+        page.click('[data-act="editor-back"]')
+        page.wait_for_selector("#home-search", timeout=10000)
+        page.click('[data-act="home-import"]')
+        page.set_input_files("#global-import", [f"{FIX}/page_cn.png", f"{FIX}/page_en.png"])
+        page.wait_for_selector(".view-editor", timeout=30000)
+        wait_editor_ready()
+        batch_ready = poll_until("""() => { const d = window.__ds.state.doc;
+            return d && d.pages.length === 2 && d.pages.every(p => p.processedAt && p.outW > 0) && !document.querySelector('.preview-busy:not([hidden])'); }""", timeout=120)
+        check(batch_ready, "two-page document is ready for batch operations")
+        page.click('[data-act="editor-select-mode"]')
+        page.wait_for_selector(".select-bar", timeout=5000)
+        page.locator('.thumb[data-index="1"]').click()
+        page.wait_for_timeout(200)
+        sel1 = page.evaluate("() => Array.from(window.__ds.state.selected)")
+        check(sel1 == [1], f"tapping a thumbnail in select mode selects just that page (selected={sel1})")
+        all_label = page.locator(".select-bar .sel-count-txt").inner_text().strip()
+        page.click('[data-act="editor-select-all"]')
+        page.wait_for_timeout(150)
+        sel_all = page.evaluate("() => Array.from(window.__ds.state.selected)")
+        none_label = page.locator(".select-bar .sel-count-txt").inner_text().strip()
+        check(len(sel_all) == 2 and all_label == "All" and none_label == "Select none",
+              f"'All' / 'Select none' toggle works independently (labels: '{all_label}' -> '{none_label}')")
+        page.click('[data-act="editor-select-all"]')
+        page.wait_for_timeout(120)
+        page.locator('.thumb[data-index="1"]').click()
+        page.wait_for_timeout(150)
+        page.click('[data-act="editor-batch-selected"]')
+        page.wait_for_selector("#batch-scope", timeout=5000)
+        scope_txt = page.locator("#batch-scope").inner_text()
+        check("1 selected" in scope_txt and "all 2 pages" in scope_txt,
+              f"batch sheet offers a selected-vs-all scope switch ('{scope_txt.replace(chr(10), ' / ')}')")
+        scope_default = page.evaluate("() => document.querySelector('#batch-scope [data-scope].on')?.dataset.scope")
+        check(scope_default == "selected", "batch scope defaults to the current selection")
+        prev_ts = page.evaluate("() => window.__ds.state.doc.pages.map(p => p.processedAt)")
+        page.click('[data-batch="textcrop-off"]')
+        page.wait_for_selector('.dialog [data-act="ok"]', timeout=5000)
+        page.click('.dialog [data-act="ok"]')
+        tc_ok = poll_until("""(prev) => { const d = window.__ds.state.doc;
+            return d.pages[1].textCrop === false && d.pages[0].textCrop !== false &&
+                d.pages[1].processedAt > prev[1] && d.pages[0].processedAt === prev[0] &&
+                !document.querySelector('.preview-busy:not([hidden])'); }""", prev_ts, timeout=90)
+        check(tc_ok, "batch 'turn off text crop' on a partial selection only reprocesses the selected page")
+        check(page.evaluate("() => window.__ds.state.selected.size") == 1, "selection is preserved after a batch operation")
+        prev_ts = page.evaluate("() => window.__ds.state.doc.pages.map(p => p.processedAt)")
+        page.click('[data-act="editor-batch-selected"]')
+        page.wait_for_selector("#batch-scope", timeout=5000)
+        page.click('#batch-scope [data-scope="all"]')
+        page.click('[data-batch="autocrop-off"]')
+        page.wait_for_selector('.dialog [data-act="ok"]', timeout=5000)
+        page.click('.dialog [data-act="ok"]')
+        ac_ok = poll_until("""(prev) => { const d = window.__ds.state.doc;
+            return d.pages.every((p,i) => p.autoCrop === false && p.processedAt > prev[i]) &&
+                !document.querySelector('.preview-busy:not([hidden])'); }""", prev_ts, timeout=120)
+        check(ac_ok, "batch 'turn off auto crop' applied to ALL pages reprocesses every page")
+        rots_before = page.evaluate("() => window.__ds.state.doc.pages.map(p => p.rotation||0)")
+        prev_ts = page.evaluate("() => window.__ds.state.doc.pages.map(p => p.processedAt)")
+        page.click('[data-act="editor-batch-selected"]')
+        page.wait_for_selector("#batch-scope", timeout=5000)
+        page.click('#batch-scope [data-scope="all"]')
+        page.click('[data-batch="rotate-ccw"]')
+        page.wait_for_selector('.dialog [data-act="ok"]', timeout=5000)
+        page.click('.dialog [data-act="ok"]')
+        rot_ok = poll_until("""(arg) => { const d = window.__ds.state.doc;
+            return d.pages.every((p,i) => ((p.rotation||0) === ((arg.rots[i]+3)%4)) && p.processedAt > arg.ts[i]) &&
+                !document.querySelector('.preview-busy:not([hidden])'); }""", {"rots": rots_before, "ts": prev_ts}, timeout=120)
+        check(rot_ok, "batch 'rotate counter-clockwise 90°' applies to the whole document")
+        # Batch autocrop-ON back on the selected page only
+        prev_ts = page.evaluate("() => window.__ds.state.doc.pages.map(p => p.processedAt)")
+        page.click('[data-act="editor-batch-selected"]')
+        page.wait_for_selector("#batch-scope", timeout=5000)
+        page.click('[data-batch="autocrop-on"]')
+        page.wait_for_selector('.dialog [data-act="ok"]', timeout=5000)
+        page.click('.dialog [data-act="ok"]')
+        acon_ok = poll_until("""(prev) => { const d = window.__ds.state.doc;
+            return d.pages[1].autoCrop === true && d.pages[0].autoCrop === false && d.pages[1].processedAt > prev[1] &&
+                !document.querySelector('.preview-busy:not([hidden])'); }""", prev_ts, timeout=90)
+        check(acon_ok, "batch 'turn on auto crop' on the selected page restores auto-crop only for that page")
+        page.click('[data-act="editor-select-mode"]')
+        page.wait_for_timeout(250)
+        check(page.locator(".select-bar").count() == 0, "leaving select mode hides the select bar")
+
+        # 14c. Filmstrip with many pages: touch swipe scrolls in select mode, far pages can be tapped,
+        # and long-press + drag still reorders
+        clone_id = page.evaluate("""async () => {
+            const ds = window.__ds; const src = ds.state.doc; const store = ds.store;
+            const id = 'd-clone-' + Date.now();
+            const pages = [];
+            for (let k = 0; k < 8; k++) {
+                const base = src.pages[k % src.pages.length];
+                const pid = base.id + '-c' + k;
+                const np = JSON.parse(JSON.stringify(base));
+                np.id = pid; np.rotation = 0; np.autoOrient = true; np.autoTurns = 0; np.autoCrop = true;
+                for (const kind of ['orig', 'proc']) {
+                    const b = await store.getBlob(store.blobKey(src.id, base.id, kind));
+                    if (b) await store.putBlob(store.blobKey(id, pid, kind), b);
+                }
+                pages.push(np);
+            }
+            const doc = { id, title: 'Filmstrip 8', pages, createdAt: Date.now(), updatedAt: Date.now() };
+            await store.putDoc(doc);
+            return id;
+        }""")
+        page.click('[data-act="editor-back"]')
+        page.wait_for_selector("#home-search", timeout=10000)
+        page.evaluate("(id) => { location.hash = '#/doc/' + id; }", clone_id)
+        page.wait_for_selector(".view-editor", timeout=15000)
+        page.wait_for_timeout(700)
+        page.click('[data-act="editor-select-mode"]')
+        page.wait_for_selector(".select-bar", timeout=5000)
+        page.wait_for_timeout(200)
+        ta = page.evaluate("() => getComputedStyle(document.querySelector('.thumbs-scroll')).touchAction")
+        check(ta == "pan-x", f"select-mode filmstrip allows horizontal touch panning (touch-action={ta})")
+        strip = page.evaluate("""() => { const el = document.querySelector('.thumbs-scroll'); const r = el.getBoundingClientRect();
+            return {left:r.left, right:r.right, top:r.top, bottom:r.bottom, cw:el.clientWidth, sw:el.scrollWidth}; }""")
+        print("  filmstrip:", strip)
+        check(strip["sw"] > strip["cw"] + 20, f"8-page filmstrip overflows the viewport (scrollWidth {strip['sw']} > clientWidth {strip['cw']})")
+        cdp = ctx.new_cdp_session(page)
+        yy = (strip["top"] + strip["bottom"]) / 2
+        x0 = strip["right"] - 24
+        cdp.send("Input.dispatchTouchEvent", {"type": "touchStart", "touchPoints": [{"x": x0, "y": yy, "id": 1}]})
+        for step in range(1, 11):
+            cdp.send("Input.dispatchTouchEvent", {"type": "touchMove", "touchPoints": [{"x": x0 - step * 22, "y": yy, "id": 1}]})
+            page.wait_for_timeout(16)
+        cdp.send("Input.dispatchTouchEvent", {"type": "touchEnd", "touchPoints": []})
+        page.wait_for_timeout(450)
+        scrolled = page.evaluate("() => document.querySelector('.thumbs-scroll').scrollLeft")
+        sel_after_swipe = page.evaluate("() => window.__ds.state.selected.size")
+        check(scrolled > 30, f"swiping the filmstrip in select mode scrolls to later pages (scrollLeft={scrolled:.0f})")
+        check(sel_after_swipe == 0, "swiping in select mode does not accidentally select a page")
+        page.evaluate("() => { const el = document.querySelector('.thumbs-scroll'); el.scrollLeft = el.scrollWidth; }")
+        page.wait_for_timeout(250)
+        box7 = page.evaluate("""() => { const r = document.querySelector('.thumb[data-index="7"]').getBoundingClientRect(); return {x: r.left + r.width/2, y: r.top + r.height/2}; }""")
+        cdp.send("Input.dispatchTouchEvent", {"type": "touchStart", "touchPoints": [{"x": box7["x"], "y": box7["y"], "id": 2}]})
+        page.wait_for_timeout(70)
+        cdp.send("Input.dispatchTouchEvent", {"type": "touchEnd", "touchPoints": []})
+        page.wait_for_timeout(380)
+        sel_far = page.evaluate("() => Array.from(window.__ds.state.selected)")
+        check(sel_far == [7], f"after scrolling, a touch tap selects the far page 8/8 (selected={sel_far})")
+        page.screenshot(path=os.path.join(SHOTS, "mobile-select-scroll.png"))
+        # Long-press then drag page 8 onto page 7 to reorder
+        order_before = page.evaluate("() => window.__ds.state.doc.pages.map(p => p.id)")
+        cdp.send("Input.dispatchTouchEvent", {"type": "touchStart", "touchPoints": [{"x": box7["x"], "y": box7["y"], "id": 3}]})
+        page.wait_for_timeout(560)
+        t6 = page.evaluate("""() => { const r = document.querySelector('.thumb[data-index="6"]').getBoundingClientRect(); return {x: r.left + r.width*0.28, y: r.top + r.height/2}; }""")
+        for step in range(1, 10):
+            x = box7["x"] + (t6["x"] - box7["x"]) * step / 9
+            cdp.send("Input.dispatchTouchEvent", {"type": "touchMove", "touchPoints": [{"x": x, "y": box7["y"], "id": 3}]})
+            page.wait_for_timeout(16)
+        cdp.send("Input.dispatchTouchEvent", {"type": "touchEnd", "touchPoints": []})
+        page.wait_for_timeout(600)
+        order_after = page.evaluate("() => window.__ds.state.doc.pages.map(p => p.id)")
+        moved_ok = (order_after != order_before and sorted(order_after) == sorted(order_before)
+                    and order_after.index(order_before[7]) == 6)
+        print("  reorder:", order_before.index(order_before[7]), "->", order_after.index(order_before[7]))
+        check(moved_ok, "long-press (420ms) followed by drag reorders pages on touch without blocking swipe scrolling")
 
         browser.close()
 

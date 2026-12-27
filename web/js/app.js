@@ -13,7 +13,7 @@ import { FILTERS, fullQuad } from './cv/pipeline.js';
 import { PAPER_SIZES } from './cv/geometry.js';
 import {
   createPageFromPhoto, detectPageCorners, processStoredPage, processStoredPageQuick, drawToCanvas,
-  previewThumb, clearPageCache, clearAllCaches,
+  previewThumb, clearPageCache, clearAllCaches, detectStoredPageOrientation,
 } from './core/processor.js';
 import {
   isLowDpi, filterDocsByQuery, movePagesTo, moveSelectedBy,
@@ -39,7 +39,7 @@ const STAGE_TEXT = {
 
 const state = {
   view: 'home',
-  settings: { lang: 'auto', defaultFilter: 'auto', camAutoCrop: true, camAutoCapture: false, export: null },
+  settings: { lang: 'auto', defaultFilter: 'auto', camAutoCrop: true, camAutoCapture: false, autoOrient: true, export: null },
   docs: [],
   doc: null,
   pageIndex: 0,
@@ -123,6 +123,7 @@ function loadSettings() {
   if (!FILTERS.includes(state.settings.defaultFilter)) state.settings.defaultFilter = 'auto';
   if (typeof state.settings.camAutoCrop !== 'boolean') state.settings.camAutoCrop = true;
   if (typeof state.settings.camAutoCapture !== 'boolean') state.settings.camAutoCapture = false;
+  if (typeof state.settings.autoOrient !== 'boolean') state.settings.autoOrient = true;
   state.settings.export = normalizeExportSettings(state.settings.export);
 }
 function saveSettings() {
@@ -229,6 +230,7 @@ async function addPhotoToDoc(doc, blob, hint = null) {
     trimBorder: true,
     autoCrop,
     textCrop: true,
+    autoOrient: state.settings.autoOrient !== false,
   });
   if (autoCrop) {
     const W = page.srcW, H = page.srcH;
@@ -569,12 +571,14 @@ function editorHtml(doc, idx) {
       ${icon(FILTER_ICONS[f] || 'sparkles', 16)}<span>${escapeHtml(filterName(f))}</span>
     </button>`).join('');
   const deskewOn = page.autoDeskew !== false;
+  const orientOn = page.autoOrient === true;
   const borderOn = page.trimBorder !== false;
   const autoCropOn = page.autoCrop !== false;
   const textCropOn = page.textCrop !== false;
   const cropReview = autoCropOn && page.cropSuspect;
   const hasQuad = page.corners && page.corners.length === 4;
   const cropReviewText = hasQuad ? t('editorCropSuspect') : t('editorCropMissing');
+  const allSelected = n > 0 && state.selected.size === n;
   return `
     <section class="view view-editor">
       <header class="topbar">
@@ -610,6 +614,7 @@ function editorHtml(doc, idx) {
           <button class="act-chip toggle ${textCropOn && !paperLocked(page) ? 'on' : ''} ${paperLocked(page) ? 'is-locked' : ''}" data-act="editor-textcrop" aria-pressed="${textCropOn && !paperLocked(page)}" aria-disabled="${paperLocked(page)}" title="${escapeHtml(t('editorTextCropHint'))}">${icon('fileText', 18)}<span>${escapeHtml(t('editorTextCrop'))}</span></button>
           <button class="act-chip" data-act="editor-rotate">${icon('rotateCw', 18)}<span>${escapeHtml(t('editorRotate'))}</span></button>
           <button class="act-chip toggle ${deskewOn ? 'on' : ''}" data-act="editor-deskew" aria-pressed="${deskewOn}">${icon('auto', 18)}<span>${escapeHtml(t('editorDeskew'))}</span></button>
+          <button class="act-chip toggle ${orientOn ? 'on' : ''}" data-act="editor-autoorient" aria-pressed="${orientOn}" title="${escapeHtml(t('editorAutoOrientHint'))}">${icon('compass', 18)}<span>${escapeHtml(t('editorAutoOrient'))}</span></button>
           <button class="act-chip toggle ${borderOn ? 'on' : ''}" data-act="editor-border" aria-pressed="${borderOn}">${icon('layers', 18)}<span>${escapeHtml(t('editorBorder'))}</span></button>
           <button class="act-chip danger" data-act="editor-delete">${icon('trash', 18)}<span>${escapeHtml(t('editorDeletePage'))}</span></button>
         </div>
@@ -617,13 +622,15 @@ function editorHtml(doc, idx) {
       <footer class="thumbs-bar">
         ${state.selectMode ? `
         <div class="select-bar">
-          <button class="sel-btn sel-count" data-act="editor-select-all" type="button">${icon('checkCircle', 14)}<span class="sel-count-txt">${escapeHtml(state.selected.size ? t('selectedCount', { n: state.selected.size }) : t('selectAll'))}</span></button>
+          <button class="sel-btn on" data-act="editor-select-mode" type="button">${escapeHtml(t('exitSelect'))}</button>
+          <button class="sel-btn sel-count" data-act="editor-select-all" type="button">${icon('checkCircle', 14)}<span class="sel-count-txt">${escapeHtml(allSelected ? t('deselectAll') : t('selectAll'))}</span></button>
           <button class="sel-btn" data-act="editor-move-early" type="button" ${state.selected.size ? '' : 'disabled'}>${escapeHtml(t('moveEarly'))}</button>
           <button class="sel-btn" data-act="editor-move-late" type="button" ${state.selected.size ? '' : 'disabled'}>${escapeHtml(t('moveLate'))}</button>
+          <button class="sel-btn" data-act="editor-batch-selected" type="button">${icon('layers', 14)}<span>${escapeHtml(t('batchMore'))}</span></button>
           <button class="sel-btn" data-act="editor-move-doc" type="button" ${state.selected.size ? '' : 'disabled'}>${escapeHtml(t('moveToDoc'))}</button>
           <button class="sel-btn danger" data-act="editor-delete-selected" type="button" ${state.selected.size ? '' : 'disabled'} aria-label="${escapeHtml(t('delete'))}">${icon('trash', 15)}</button>
-          <button class="sel-btn on" data-act="editor-select-mode" type="button">${escapeHtml(t('exitSelect'))}</button>
-        </div>` : `
+        </div>
+        <div class="thumbs-hint"><b>${escapeHtml(t('selectedCount', { n: state.selected.size }))}</b> · ${escapeHtml(t('selectHint'))}</div>` : `
         <div class="thumbs-tools">
           <span class="thumbs-tip">${escapeHtml(t('pageCount', { n }))} · ${escapeHtml(t('sortDragHint'))}</span>
           <div class="thumbs-tool-btns">
@@ -882,9 +889,18 @@ function refreshEditor() {
   const doc = state.doc;
   if (!doc || !doc.pages.length) return;
   state.pageIndex = Math.max(0, Math.min(doc.pages.length - 1, state.pageIndex));
-  appRoot().innerHTML = editorHtml(doc, state.pageIndex);
-  wireEdgeFades(appRoot());
-  wirePreviewZoom(appRoot());
+  const root = appRoot();
+  const prevStrip = root.querySelector('.thumbs-scroll');
+  const prevScroll = prevStrip ? prevStrip.scrollLeft : 0;
+  const prevSelScroll = root.querySelector('.select-bar');
+  const prevSelScrollLeft = prevSelScroll ? prevSelScroll.scrollLeft : 0;
+  root.innerHTML = editorHtml(doc, state.pageIndex);
+  const strip = root.querySelector('.thumbs-scroll');
+  if (strip && prevScroll > 0) strip.scrollLeft = prevScroll;
+  const selBar = root.querySelector('.select-bar');
+  if (selBar && prevSelScrollLeft > 0) selBar.scrollLeft = prevSelScrollLeft;
+  wireEdgeFades(root);
+  wirePreviewZoom(root);
   setPreview(doc, doc.pages[state.pageIndex]);
 }
 
@@ -935,6 +951,7 @@ function syncEditorControls(page) {
   if (cChip) cChip.classList.toggle('is-muted', !!page.origRemoved);
   toggle('editor-textcrop', page.textCrop !== false && !locked);
   toggle('editor-deskew', page.autoDeskew !== false);
+  toggle('editor-autoorient', page.autoOrient === true);
   toggle('editor-border', page.trimBorder !== false);
   const tcChip = root.querySelector('.act-chip[data-act="editor-textcrop"]');
   if (tcChip) {
@@ -1489,45 +1506,202 @@ function openMoveToDocSheet(doc, indices) {
   });
 }
 
-function openBatchSheet(doc) {
+/* ---------------------------------------------------------- batch actions */
+
+const BATCH_SECTIONS = [
+  ['batchSectionRotate', ['rotate-cw', 'rotate-ccw']],
+  ['batchSectionCrop', ['autocrop-off', 'autocrop-on', 'textcrop-off', 'textcrop-on']],
+  ['batchSectionOther', ['orient', 'deskew-off', 'deskew-on', 'border-off', 'border-on', 'filter', 'paper']],
+];
+
+function batchOpDef(kind, cur) {
+  switch (kind) {
+    case 'rotate-cw': return { icon: 'rotateCw', label: t('batchRotateCw'), sub: '' };
+    case 'rotate-ccw': return { icon: 'rotateCcw', label: t('batchRotateCcw'), sub: '' };
+    case 'autocrop-off': return { icon: 'scanLine', label: t('batchAutoCropOff'), sub: t('batchAutoCropOffSub') };
+    case 'autocrop-on': return { icon: 'scanLine', label: t('batchAutoCropOn'), sub: t('batchAutoCropOnSub') };
+    case 'textcrop-off': return { icon: 'fileText', label: t('batchTextCropOff'), sub: t('batchTextCropOffSub') };
+    case 'textcrop-on': return { icon: 'fileText', label: t('batchTextCropOn'), sub: t('batchTextCropOnSub') };
+    case 'orient': return { icon: 'compass', label: t('batchOrientRedetect'), sub: t('batchOrientRedetectSub') };
+    case 'deskew-off': return { icon: 'auto', label: t('batchDeskewOff'), sub: '' };
+    case 'deskew-on': return { icon: 'auto', label: t('batchDeskewOn'), sub: '' };
+    case 'border-off': return { icon: 'layers', label: t('batchBorderOff'), sub: '' };
+    case 'border-on': return { icon: 'layers', label: t('batchBorderOn'), sub: '' };
+    case 'filter': return { icon: 'sparkles', label: t('batchFilterRow', { name: filterName(cur.filter) }), sub: filterDesc(cur.filter) };
+    case 'paper': return { icon: 'fileText', label: t('batchPaperRow', { name: paperChipLabel(cur) }), sub: t('paperPickedSub', { w: cur.outW || 0, h: cur.outH || 0 }) };
+    default: return { icon: 'layers', label: kind, sub: '' };
+  }
+}
+
+/**
+ * Batch sheet. In select mode it can target the selected pages or every page;
+ * from the normal toolbar ("Batch") it always targets the whole document.
+ */
+function openBatchSheet(doc, opts = {}) {
   const cur = doc.pages[state.pageIndex];
   if (!cur) return;
-  const opt = (kind, ic, label, sub) => `
-    <button class="option-row" data-batch="${kind}">
-      <span class="option-ic">${icon(ic, 22)}</span>
-      <span class="option-text"><b>${escapeHtml(label)}</b><small>${escapeHtml(sub)}</small></span>
-      ${icon('chevronRight', 20, 'muted')}
-    </button>`;
+  const total = doc.pages.length;
+  const canScope = !!opts.selectMode && state.selected.size > 0;
+  let scope = opts.selectMode && state.selected.size > 0 ? 'selected' : 'all';
+  const scopePill = (id, label) => `<button class="seg-btn ${scope === id ? 'on' : ''}" data-scope="${id}" type="button">${escapeHtml(label)}</button>`;
+  const scopeHtml = canScope ? `
+      <div class="field">
+        <span class="field-label">${escapeHtml(t('batchScopeLabel'))}</span>
+        <div class="seg seg-sm" id="batch-scope">
+          ${scopePill('selected', t('batchScopeSelected', { n: state.selected.size }))}
+          ${scopePill('all', t('batchScopeAll', { n: total }))}
+        </div>
+      </div>` : '';
+  const rowHtml = (kind) => {
+    const def = batchOpDef(kind, cur);
+    return `
+      <button class="option-row" data-batch="${kind}" type="button">
+        <span class="option-ic">${icon(def.icon, 22)}</span>
+        <span class="option-text"><b>${escapeHtml(def.label)}</b>${def.sub ? `<small>${escapeHtml(def.sub)}</small>` : ''}</span>
+        ${icon('chevronRight', 20, 'muted')}
+      </button>`;
+  };
+  const sectionsHtml = BATCH_SECTIONS.map(([titleKey, kinds]) => `
+      <div class="batch-section">
+        <span class="field-label sub-label">${escapeHtml(t(titleKey))}</span>
+        <div class="option-list batch-list">${kinds.map(rowHtml).join('')}</div>
+      </div>`).join('');
+
   openSheet({
     title: t('batchTitle'),
-    html: `<div class="option-list batch-list">${[
-      opt('rotate', 'rotateCw', t('batchRotateAll'), t('pageCount', { n: doc.pages.length })),
-      opt('filter', 'sparkles', t('batchFilterAll', { name: filterName(cur.filter) }), filterDesc(cur.filter)),
-      opt('paper', 'fileText', t('batchPaperAll', { name: paperChipLabel(cur) }), t('paperPickedSub', { w: cur.outW || 0, h: cur.outH || 0 })),
-    ].join('')}</div>`,
+    className: 'sheet-batch',
+    html: `<div class="batch-sheet-body">${scopeHtml}${sectionsHtml}</div>`,
     mount: (sheetEl, close) => {
+      const scopeSeg = sheetEl.querySelector('#batch-scope');
+      if (scopeSeg) {
+        scopeSeg.addEventListener('click', (e) => {
+          const b = e.target.closest('.seg-btn');
+          if (!b) return;
+          scope = b.dataset.scope;
+          scopeSeg.querySelectorAll('.seg-btn').forEach((x) => x.classList.toggle('on', x === b));
+        });
+      }
       sheetEl.querySelectorAll('[data-batch]').forEach((b) => b.addEventListener('click', async () => {
         const kind = b.dataset.batch;
+        const indices = scope === 'selected'
+          ? Array.from(state.selected).filter((i) => doc.pages[i]).sort((x, y) => x - y)
+          : doc.pages.map((_, i) => i);
+        if (!indices.length) return;
+        const def = batchOpDef(kind, cur);
+        const scopeText = scope === 'selected'
+          ? t('batchScopeSelected', { n: indices.length })
+          : t('batchScopeAll', { n: indices.length });
         close();
-        const label = kind === 'rotate' ? t('batchRotateAll') : kind === 'filter' ? t('batchFilterAll', { name: filterName(cur.filter) }) : t('batchPaperAll', { name: paperChipLabel(cur) });
-        const ok = await confirmDialog({ title: t('batchTitle'), body: `${label} — ${t('pageCount', { n: doc.pages.length })}`, confirmLabel: t('ok') });
+        const ok = await confirmDialog({
+          title: t('batchConfirmTitle'),
+          body: t('batchConfirmBody', { scope: scopeText, op: def.label }),
+          confirmLabel: t('ok'),
+        });
         if (!ok || state.doc !== doc) return;
-        if (kind === 'rotate') {
-          for (const p of doc.pages) p.rotation = ((p.rotation || 0) + 1) % 4;
-        } else if (kind === 'filter') {
-          for (const p of doc.pages) p.filter = cur.filter;
-        } else if (kind === 'paper') {
-          for (const p of doc.pages) p.paper = cur.paper ?? 'auto';
-        }
-        try { await store.putDoc(doc); } catch (e) { console.warn(e); }
-        for (const p of doc.pages) scheduleReprocess(doc, p);
-        toast(t('batchRunning', { i: 0, n: doc.pages.length }));
-        await waitForReprocessIdle();
-        toast(t('batchDone', { n: doc.pages.length }));
-        if (state.view === 'editor' && state.doc === doc) refreshEditor();
+        await applyBatch(doc, indices, kind);
       }));
     },
   });
+}
+
+/** Apply one batch operation to the given page indices, then reprocess them. */
+async function applyBatch(doc, indices, kind) {
+  const pages = indices.map((i) => doc.pages[i]).filter(Boolean);
+  if (!pages.length) return;
+  const cur = doc.pages[state.pageIndex] || pages[0];
+  const targets = new Set();
+  let skipped = 0;
+  let turned = 0;
+  const mark = (p) => targets.add(p);
+
+  if (kind === 'rotate-cw' || kind === 'rotate-ccw') {
+    const delta = kind === 'rotate-cw' ? 1 : 3;
+    for (const p of pages) { p.rotation = (((p.rotation || 0) + delta) % 4 + 4) % 4; mark(p); }
+  } else if (kind === 'autocrop-off') {
+    for (const p of pages) {
+      p.autoCrop = false;
+      p.cropSuspect = false;
+      p.cropGuardReasons = [];
+      mark(p);
+    }
+  } else if (kind === 'autocrop-on') {
+    for (const p of pages) {
+      if (p.origRemoved) { skipped++; continue; }
+      p.autoCrop = true;
+      p.cropSuspect = false;
+      p.cropGuardReasons = [];
+      if (!(p.corners && p.corners.length === 4)) {
+        // Pages scanned full-frame have no stored corners: re-detect from the original.
+        // If the page still fills the frame, auto crop stays on in whole-page mode.
+        let det = null;
+        try {
+          const orig = await store.getBlob(store.blobKey(doc.id, p.id, 'orig'));
+          if (orig) det = await detectPageCorners(p, orig);
+        } catch (e) { console.warn('[batch detect]', e); }
+        if (det && det.confidence > 0.25 && det.source && det.source !== 'full') {
+          p.corners = det.quad.map((q) => ({ x: Math.round(q.x), y: Math.round(q.y) }));
+          p.detected = true;
+          p.cornersManual = false;
+          p.cropSource = 'still';
+          p.cropSuspect = !!det.marginal;
+        } else {
+          p.corners = null;
+          p.detected = false;
+          p.cropSource = 'none';
+        }
+      }
+      mark(p);
+    }
+  } else if (kind === 'textcrop-off' || kind === 'textcrop-on') {
+    const on = kind === 'textcrop-on';
+    for (const p of pages) { p.textCrop = on; mark(p); }
+  } else if (kind === 'deskew-off' || kind === 'deskew-on') {
+    const on = kind === 'deskew-on';
+    for (const p of pages) { p.autoDeskew = on; mark(p); }
+  } else if (kind === 'border-off' || kind === 'border-on') {
+    const on = kind === 'border-on';
+    for (const p of pages) { p.trimBorder = on; mark(p); }
+  } else if (kind === 'filter') {
+    for (const p of pages) { p.filter = cur.filter; mark(p); }
+  } else if (kind === 'paper') {
+    for (const p of pages) { p.paper = cur.paper ?? 'auto'; mark(p); }
+  } else if (kind === 'orient') {
+    for (const p of pages) {
+      if (p.origRemoved) { skipped++; continue; }
+      let ori = null;
+      try { ori = await detectStoredPageOrientation(doc, p); } catch (e) { console.warn('[batch orient]', e); }
+      if (!ori) { skipped++; continue; }
+      p.autoOrient = true;
+      if (ori.turns) {
+        p.rotation = (((p.rotation || 0) + ori.turns) % 4 + 4) % 4;
+        p.autoTurns = (((p.autoTurns || 0) + ori.turns) % 4 + 4) % 4;
+        turned++;
+        mark(p);
+      }
+    }
+    try { await store.putDoc(doc); } catch (e) { console.warn(e); }
+    toast(t('batchOrientDone', { n: pages.length - skipped, m: turned }) + (skipped ? ` · ${t('batchSkippedNoOrig', { n: skipped })}` : ''));
+    if (turned) {
+      for (const p of pages) if (targets.has(p)) scheduleReprocess(doc, p);
+      await waitForReprocessIdle();
+      if (state.view === 'editor' && state.doc === doc) refreshEditor();
+    } else if (state.view === 'editor' && state.doc === doc) {
+      syncEditorControls(doc.pages[state.pageIndex]);
+    }
+    return;
+  }
+
+  try { await store.putDoc(doc); } catch (e) { console.warn(e); }
+  const list = pages.filter((p) => targets.has(p));
+  if (!list.length) {
+    toast(skipped ? t('batchSkippedNoOrig', { n: skipped }) : t('batchNoChange'));
+    return;
+  }
+  for (const p of list) scheduleReprocess(doc, p);
+  toast(t('batchRunning', { i: 1, n: list.length }));
+  await waitForReprocessIdle();
+  toast(t('batchDone', { n: list.length }) + (skipped ? ` · ${t('batchSkippedNoOrig', { n: skipped })}` : ''));
+  if (state.view === 'editor' && state.doc === doc) refreshEditor();
 }
 
 function syncSelectionUI(doc) {
@@ -1536,15 +1710,26 @@ function syncSelectionUI(doc) {
     const i = Number(el.dataset.index);
     el.classList.toggle('sel', state.selected.has(i));
   });
+  const n = doc ? doc.pages.length : 0;
+  const allSel = n > 0 && state.selected.size === n;
   const sc = root.querySelector('.select-bar .sel-count-txt');
-  if (sc) sc.textContent = state.selected.size ? t('selectedCount', { n: state.selected.size }) : t('selectAll');
+  if (sc) sc.textContent = allSel ? t('deselectAll') : t('selectAll');
+  const hint = root.querySelector('.thumbs-hint b');
+  if (hint) hint.textContent = t('selectedCount', { n: state.selected.size });
   root.querySelectorAll('.select-bar .sel-btn').forEach((b) => {
     const act = b.dataset.act;
     if (['editor-move-early', 'editor-move-late', 'editor-move-doc', 'editor-delete-selected'].includes(act)) b.disabled = !state.selected.size;
   });
 }
 
-/** Pointer-based filmstrip drag reorder (mouse drag anytime; touch in Select mode). */
+/* ------------------------------------------------------------- filmstrip */
+
+let filmSuppressClickUntil = 0;
+/** Pointer-based filmstrip reorder.
+ *  Mouse: drag anywhere (>8 px) reorders.
+ *  Touch: normal mode scrolls natively; in Select mode a tap toggles the page,
+ *  a horizontal swipe scrolls the strip, and a long-press (~420 ms without
+ *  moving) lifts the page for drag-sorting (selected pages move together). */
 function wireFilmstripDrag(root) {
   if (root._filmDragWired) return;
   root._filmDragWired = true;
@@ -1552,31 +1737,75 @@ function wireFilmstripDrag(root) {
     if (e.target.closest('.thumbs-scroll')) e.preventDefault();
   });
   let drag = null;
+  let holdTimer = null;
+  const clearHold = () => { if (holdTimer) { clearTimeout(holdTimer); holdTimer = null; } };
+  const endDrag = () => {
+    clearHold();
+    if (!drag) return;
+    if (drag.strip) {
+      drag.strip.classList.remove('drag-sorting');
+      drag.strip.querySelectorAll('.drop-before, .drop-end').forEach((el) => el.classList.remove('drop-before', 'drop-end'));
+    }
+    drag = null;
+  };
+  const activateDrag = () => {
+    if (!drag || drag.active) return;
+    drag.active = true;
+    drag.mode = 'drag';
+    drag.strip.classList.add('drag-sorting');
+  };
+
   root.addEventListener('pointerdown', (e) => {
     if (state.view !== 'editor' || !state.doc) return;
-    if (e.button !== undefined && e.button !== 0) return;
+    if (e.button !== undefined && e.button !== 0 && e.pointerType === 'mouse') return;
     const thumb = e.target.closest('.thumbs-scroll .thumb[data-index]');
     if (!thumb || thumb.classList.contains('thumb-add')) return;
     const strip = thumb.closest('.thumbs-scroll');
-    // Touch users enter Select mode to drag-sort without fighting horizontal scroll.
-    if (e.pointerType !== 'mouse' && !state.selectMode) return;
+    const touch = e.pointerType !== 'mouse';
+    if (touch && !state.selectMode) return; // let the browser scroll the strip
     drag = {
       startIdx: Number(thumb.dataset.index),
       startX: e.clientX, startY: e.clientY,
-      pointerId: e.pointerId, active: false, dropIndex: null, strip,
+      pointerId: e.pointerId, active: false, dropIndex: null, strip, touch,
+      startScroll: strip.scrollLeft,
     };
+    if (touch) {
+      clearHold();
+      holdTimer = setTimeout(() => {
+        holdTimer = null;
+        if (drag && !drag.active) {
+          activateDrag();
+          try { if (navigator.vibrate) navigator.vibrate(12); } catch { /* ignore */ }
+        }
+      }, 420);
+    }
   });
+
+  // Block the browser from scrolling once a long-press drag is active.
+  root.addEventListener('touchmove', (e) => {
+    if (drag && drag.touch && drag.active) e.preventDefault();
+  }, { passive: false });
+
   window.addEventListener('pointermove', (e) => {
     if (!drag || e.pointerId !== drag.pointerId) return;
+    const dx = e.clientX - drag.startX, dy = e.clientY - drag.startY;
     if (!drag.active) {
-      if (Math.hypot(e.clientX - drag.startX, e.clientY - drag.startY) < 8) return;
-      drag.active = true;
-      drag.strip.classList.add('drag-sorting');
+      if (Math.hypot(dx, dy) < 8) return;
+      if (drag.touch) {
+        // Moving before the long-press fired: this is a scroll gesture.
+        endDrag();
+        return;
+      }
+      activateDrag();
     }
     e.preventDefault();
     const doc = state.doc;
     if (!doc) return;
-    const thumbs = Array.from(drag.strip.querySelectorAll('.thumb[data-index]'));
+    const strip = drag.strip;
+    const srect = strip.getBoundingClientRect();
+    if (e.clientX < srect.left + 30) strip.scrollLeft -= 14;
+    else if (e.clientX > srect.right - 30) strip.scrollLeft += 14;
+    const thumbs = Array.from(strip.querySelectorAll('.thumb[data-index]'));
     // Compute insertion slot before which to drop (0..n).
     let slot = thumbs.length;
     for (let i = 0; i < thumbs.length; i++) {
@@ -1589,20 +1818,21 @@ function wireFilmstripDrag(root) {
       el.classList.toggle('drop-end', false);
     });
   }, { passive: false });
+
   const finish = async (e) => {
     if (!drag || (e && e.pointerId !== undefined && e.pointerId !== drag.pointerId)) return;
-    const d = drag; drag = null;
-    if (d.strip) {
-      d.strip.classList.remove('drag-sorting');
-      d.strip.querySelectorAll('.drop-before, .drop-end').forEach((el) => el.classList.remove('drop-before', 'drop-end'));
-    }
-    if (!d.active || d.dropIndex == null || !state.doc) return;
+    const d = drag;
+    const wasActive = d.active;
+    const dropIndex = d.dropIndex;
+    endDrag();
+    if (wasActive) filmSuppressClickUntil = Date.now() + 380;
+    if (!wasActive || dropIndex == null || !state.doc) return;
     const doc = state.doc;
     const movingIndices = state.selectMode && state.selected.has(d.startIdx)
       ? Array.from(state.selected) : [d.startIdx];
     const activePageId = doc.pages[state.pageIndex] && doc.pages[state.pageIndex].id;
     const prevOrder = doc.pages.map((p) => p.id).join(',');
-    const nextSel = movePagesTo(doc.pages, movingIndices, d.dropIndex);
+    const nextSel = movePagesTo(doc.pages, movingIndices, dropIndex);
     if (doc.pages.map((p) => p.id).join(',') === prevOrder) return;
     if (state.selectMode) state.selected = nextSel;
     state.pageIndex = Math.max(0, doc.pages.findIndex((p) => p.id === activePageId));
@@ -1610,10 +1840,10 @@ function wireFilmstripDrag(root) {
     if (state.view === 'editor' && state.doc === doc) refreshEditor();
   };
   window.addEventListener('pointerup', finish);
-  window.addEventListener('pointercancel', () => {
+  window.addEventListener('pointercancel', (e) => {
     if (!drag) return;
-    const s = drag.strip; drag = null;
-    if (s) { s.classList.remove('drag-sorting'); s.querySelectorAll('.drop-before').forEach((el) => el.classList.remove('drop-before')); }
+    if (e && e.pointerId !== undefined && e.pointerId !== drag.pointerId) return;
+    endDrag(); // includes a pending long-press: the gesture became a scroll
   });
 }
 
@@ -2058,6 +2288,10 @@ function openSettingsSheet() {
           ${FILTERS.map((f) => `<option value="${f}" ${f === state.settings.defaultFilter ? 'selected' : ''}>${escapeHtml(filterName(f))}</option>`).join('')}
         </select>
       </div>
+      <label class="switch-row">
+        <span class="switch-text"><b>${escapeHtml(t('setAutoOrient'))}</b><small>${escapeHtml(t('setAutoOrientSub'))}</small></span>
+        <input type="checkbox" class="switch" id="set-auto-orient" ${state.settings.autoOrient !== false ? 'checked' : ''}>
+      </label>
       <div class="field">
         <span class="field-label">${escapeHtml(t('setStorage'))}</span>
         <p class="hint" id="set-usage">${escapeHtml(t('loading'))}</p>
@@ -2123,6 +2357,10 @@ function openSettingsSheet() {
       });
       $('#set-filter').addEventListener('change', (e) => {
         state.settings.defaultFilter = e.target.value;
+        saveSettings();
+      });
+      $('#set-auto-orient').addEventListener('change', (e) => {
+        state.settings.autoOrient = e.target.checked;
         saveSettings();
       });
       $('#set-clear').addEventListener('click', async () => {
@@ -2350,6 +2588,7 @@ async function onAppClick(e) {
       return;
     }
     if (act === 'editor-select') {
+      if (Date.now() < filmSuppressClickUntil) return;
       const i = parseInt(el.dataset.index, 10);
       if (!Number.isFinite(i) || !doc.pages[i]) return;
       if (state.selectMode) {
@@ -2395,6 +2634,46 @@ async function onAppClick(e) {
       return;
     }
     if (act === 'editor-batch') { openBatchSheet(doc); return; }
+    if (act === 'editor-batch-selected') {
+      openBatchSheet(doc, { selectMode: true });
+      return;
+    }
+    if (act === 'editor-autoorient') {
+      if (page.autoOrient === true) {
+        // Turn off: undo the automatic quarter turns (manual rotations stay).
+        page.autoOrient = false;
+        const at = (((page.autoTurns || 0) % 4) + 4) % 4;
+        if (at) page.rotation = (((page.rotation || 0) - at) % 4 + 4) % 4;
+        page.autoTurns = 0;
+        reprocessCurrent();
+        toast(t('autoOrientOff'));
+      } else {
+        setReprocessing(true);
+        await nextFrame();
+        let ori = null;
+        try { ori = await detectStoredPageOrientation(doc, page); } catch (e) { console.warn('[orient]', e); }
+        if (state.doc !== doc) { setReprocessing(false); return; }
+        if (!ori) {
+          setReprocessing(false);
+          toast(t('origRemovedOrient'), { duration: 3200 });
+          return;
+        }
+        setReprocessing(false);
+        page.autoOrient = true;
+        if (ori.turns) {
+          page.rotation = (((page.rotation || 0) + ori.turns) % 4 + 4) % 4;
+          page.autoTurns = (((page.autoTurns || 0) + ori.turns) % 4 + 4) % 4;
+          try { await store.putDoc(doc); } catch (e2) { console.warn(e2); }
+          reprocessCurrent();
+          toast(t('autoOrientApplied'));
+        } else {
+          try { await store.putDoc(doc); } catch (e2) { console.warn(e2); }
+          syncEditorControls(page);
+          toast(t('autoOrientUpright'));
+        }
+      }
+      return;
+    }
     if (act === 'editor-dpi-boost') {
       if (page.dpiBoost) {
         page.dpiBoost = false;

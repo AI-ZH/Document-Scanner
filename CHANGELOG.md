@@ -2,6 +2,61 @@
 
 All notable changes to **Document Scanner** are documented here.
 
+## v2.10.0 — 2026-12-27
+
+Feature release: auto page-orientation detection with a switch, batch operations on selected pages
+(selected N vs. all pages), and a select-mode filmstrip that scrolls by swipe and reorders by
+long-press. Android `versionCode` 19.
+Unit tests: 73 (was 68); E2E checks: 148 (was 124).
+
+### Added
+- **Auto page orientation** (`web/js/cv/orient.js`, pure JS, no OCR). During processing the
+  rectified page is analysed at 720 px: integral-image adaptive binarisation → row/column
+  projection variance ratio (≥1.45) picks the text-line axis → text lines are segmented
+  (hairlines, blobs and full-width rules dropped) → left/right edge residuals of body lines are
+  fitted and their IQR asymmetry compared. Confident sideways/upside-down pages are rotated upright
+  on import (`page.autoOrient`, `page.autoTurns`, `page.orientationConfidence`). New per-page
+  chip **Auto orient** (compass icon) turns the automatic turns off/on — turning it off undoes
+  only the automatic turns and keeps manual rotations; turning it on re-detects the stored
+  original. New **Settings → Auto-orientation** switch (on by default); when off, imports keep the
+  orientation they were shot in. Verified on real samples × 4 rotations (20/20 correct, 8–25 ms per
+  page); centred layouts and blank pages conservatively return 0 turns.
+- **Batch operations for selected pages** — in Select mode the toolbar now has an explicit
+  **All / Select none** button (independent of the counter) and a **Batch…** entry that opens a
+  batch sheet with a **Selected N / All M pages** scope switch (defaults to the selection).
+  Operations: rotate clockwise / counter-clockwise 90°, auto crop off/on, text crop off/on,
+  re-detect orientation, auto-straighten off/on, border cleanup off/on, apply the current
+  filter, apply the current paper size. Selection and filmstrip scroll position are preserved
+  after a batch run; turning auto crop on for a full-frame page re-detects corners or keeps it
+  in whole-page mode instead of skipping.
+- **Select-mode filmstrip scroll & long-press reorder** — previously the filmstrip had
+  `touch-action: none` in select mode and any touch move started a drag, so with many pages
+  (e.g. 24) pages beyond the first screen could never be reached while selecting. Now
+  `.thumbs-scroll.in-select { touch-action: pan-x }`: a horizontal swipe scrolls naturally, a tap
+  toggles the page, and a ~420 ms long-press lifts the page for drag-sorting (with touchmove
+  suppression and a click guard after the drag). A hint line under the toolbar explains
+  "Tap to select · long-press to drag-sort · swipe to scroll".
+
+### Fixed
+- **Pages ≥ 6 could not be selected in multi-select mode** on phones (root cause above).
+- **No way to batch-edit only some pages**: batch previously always applied to every page; the
+  old "已选 N 页" button doubled as select-all/clear. Both issues are replaced by the new
+  All/Select none toggle and the scoped batch sheet.
+- **Batch "auto crop on" skipped full-frame pages** with the wrong "original cleaned" toast;
+  it now re-detects corners or enables whole-page mode and only reports skipped pages whose
+  original was actually removed.
+
+### Tests
+- `tests/orient.test.mjs` (5 new): all four rotations of left-aligned text pages detected
+  correctly, upright returns 0, centred layouts and blank/micro rasters return 0, skewed pages
+  stay upright. `tests/i18n.test.mjs` covers all new zh/en keys.
+- E2E section 14 (24 new checks): sideways import auto-rotates upright (rotation 3, portrait
+  output), per-page chip off/on, settings switch on/off behaviour, 180° upright fix; partial-
+  selection vs all-pages batch ops (text crop off, auto crop off/on, rotate CCW), scope default,
+  selection preserved; 8-page filmstrip with real CDP touch events — `touch-action: pan-x`,
+  swipe scrolls (scrollLeft 126 px) without selecting, tap selects page 8/8, long-press + drag
+  reorders 8 → 7.
+
 ## v2.9.1 — 2026-12-23
 
 Patch release: multi-select toolbar label fix + i18n regression guard. Android `versionCode` 18.
