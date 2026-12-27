@@ -160,7 +160,7 @@ def main():
         page.goto(base, wait_until="load")
         page.wait_for_selector(".view-home h1", timeout=15000)
         check(page.inner_text("h1").strip() == "Document Scanner", "home renders in English")
-        check(page.evaluate("() => window.__ds.version") == "2.10.0", "app version is 2.10.0")
+        check(page.evaluate("() => window.__ds.version") == "2.11.0", "app version is 2.11.0")
         page.wait_for_timeout(500)
         ls = page.evaluate("""() => { const b = document.querySelector('.lang-switch'); if (!b) return null;
             const r = b.getBoundingClientRect(); const sub = document.querySelector('.brand-text p');
@@ -470,7 +470,7 @@ def main():
         print("  prefs pdf mediabox:", float(mb.width), float(mb.height), "| producer:", PdfReader(prefs_pdf).metadata.producer)
         check(abs(float(mb.width) - 595.28) < 1.5 and abs(float(mb.height) - 841.89) < 1.5, "remembered A4 option drives the exported PDF page size")
         meta_txt = (PdfReader(prefs_pdf).metadata.producer or "") + " | " + (PdfReader(prefs_pdf).metadata.creator or "")
-        check("2.10.0" in meta_txt, f"PDF metadata carries the real app version ({meta_txt})")
+        check("2.11.0" in meta_txt, f"PDF metadata carries the real app version ({meta_txt})")
         # restore defaults for the rest of the run
         page.evaluate("() => { window.__ds.state.settings.export = null; }")
         page.click(".sheet-close")
@@ -923,7 +923,7 @@ def main():
         check(refilter_ok, "changing filter on an original-cleaned page still works via stored processed bitmap fallback")
 
         # ------------------------------------------------------------------
-        print("14. v2.10.0: auto orientation, selected-page batch ops, select-mode filmstrip scroll + long-press")
+        print("14. v2.10.0/v2.11.0: auto orientation, selected-page batch ops, select-mode filmstrip scroll + long-press, batch progress")
         from PIL import Image
         rot90 = os.path.join(tmp, "page_cn_cw90.png")
         Image.open(os.path.join(FIX, "page_cn.png")).rotate(-90, expand=True).save(rot90)
@@ -1149,6 +1149,87 @@ def main():
                     and order_after.index(order_before[7]) == 6)
         print("  reorder:", order_before.index(order_before[7]), "->", order_after.index(order_before[7]))
         check(moved_ok, "long-press (420ms) followed by drag reorders pages on touch without blocking swipe scrolling")
+
+        # 14d. v2.11.0: multi-page work shows a determinate progress card with elapsed time
+        # and an ETA; import shows per-page progress too.
+        page.click('[data-act="editor-select-mode"]')
+        page.wait_for_timeout(250)
+        page.click('[data-act="editor-batch"]')
+        page.wait_for_selector('[data-batch="textcrop-off"]', timeout=5000)
+        prev_ts = page.evaluate("() => window.__ds.state.doc.pages.map(p => p.processedAt)")
+        page.click('[data-batch="textcrop-off"]')
+        page.wait_for_selector('.dialog [data-act="ok"]', timeout=5000)
+        page.click('.dialog [data-act="ok"]')
+        mid_prog = None
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            info = page.evaluate("""() => { const el = document.getElementById('work-progress');
+                if (!el || !el.classList.contains('on')) return null;
+                return {title: el.querySelector('.wp-title')?.textContent || '', pct: el.querySelector('.wp-pct')?.textContent || '',
+                        width: el.querySelector('.wp-bar i')?.style.width || '', sub: el.querySelector('.wp-sub')?.textContent || '',
+                        ariaNow: el.getAttribute('aria-valuenow'), ariaMax: el.getAttribute('aria-valuemax')}; }""")
+            if info:
+                mid_prog = info
+                break
+            page.wait_for_timeout(60)
+        print("  progress card mid-batch:", mid_prog)
+        check(mid_prog is not None, "batch processing 8 pages shows a determinate progress card")
+        if mid_prog:
+            check("Batch processing" in mid_prog["title"] and "/8" in mid_prog["title"] and mid_prog["ariaMax"] == "8",
+                  f"progress card names the batch page count ('{mid_prog['title']}')")
+            check("elapsed" in mid_prog["sub"] and ("left" in mid_prog["sub"] or "Estimating" in mid_prog["sub"] or "Almost done" in mid_prog["sub"]),
+                  f"progress card shows elapsed time and a remaining-time estimate ('{mid_prog['sub']}')")
+        page.wait_for_timeout(2800)
+        later_prog = page.evaluate("""() => { const el = document.getElementById('work-progress');
+            if (!el || !el.classList.contains('on')) return null;
+            return {title: el.querySelector('.wp-title')?.textContent || '', pct: el.querySelector('.wp-pct')?.textContent || '',
+                    width: el.querySelector('.wp-bar i')?.style.width || '', sub: el.querySelector('.wp-sub')?.textContent || '',
+                    now: Number(el.getAttribute('aria-valuenow')), max: Number(el.getAttribute('aria-valuemax'))}; }""")
+        print("  progress card after ~3s:", later_prog)
+        page.screenshot(path=os.path.join(SHOTS, "mobile-batch-progress.png"))
+        check(later_prog is not None and later_prog["now"] >= 1 and later_prog["now"] < 8 and later_prog["max"] == 8,
+              f"progress advances page by page mid-batch ({later_prog and (str(later_prog['now']) + '/' + str(later_prog['max']))})")
+        if later_prog:
+            check("%" in later_prog["pct"] and later_prog["pct"] != "0%"
+                  and ("left" in later_prog["sub"] or "Almost done" in later_prog["sub"]),
+                  f"progress bar percentage and ETA update as pages finish ('{later_prog['pct']}', '{later_prog['sub']}')")
+        done8 = poll_until("""(prev) => { const d = window.__ds.state.doc;
+            return d.pages.every((p,i) => p.textCrop === false && p.processedAt > prev[i])
+                && !document.getElementById('work-progress')?.classList.contains('on')
+                && !document.querySelector('.preview-busy:not([hidden])'); }""", prev_ts, timeout=180)
+        check(done8, "8-page batch finishes and the progress card hides itself")
+        t8 = page.evaluate("() => document.querySelector('.toast-root')?.textContent || ''")
+        check("Updated 8 pages" in t8, f"batch completion toast reports the total ('{t8}')")
+
+        page.click('[data-act="editor-back"]')
+        page.wait_for_selector("#home-search", timeout=10000)
+        page.click('[data-act="home-import"]')
+        page.set_input_files("#global-import", [f"{FIX}/page_cn.png", f"{FIX}/page_en.png", f"{FIX}/page_cn.png"])
+        page.wait_for_selector(".view-editor", timeout=30000)
+        imp_prog = None
+        deadline = time.time() + 20
+        while time.time() < deadline:
+            info = page.evaluate("""() => { const el = document.getElementById('work-progress');
+                if (!el || !el.classList.contains('on')) return null;
+                return {title: el.querySelector('.wp-title')?.textContent || '', sub: el.querySelector('.wp-sub')?.textContent || '',
+                        pct: el.querySelector('.wp-pct')?.textContent || ''}; }""")
+            if info and "Processing page" in info["title"]:
+                imp_prog = info
+                break
+            page.wait_for_timeout(50)
+        print("  import progress card:", imp_prog)
+        check(imp_prog is not None and "/3" in imp_prog["title"],
+              f"importing 3 pages shows per-page progress ({imp_prog})")
+        imp_done = poll_until("""() => { const d = window.__ds.state.doc;
+            return !!(d && d.pages.length === 3 && d.pages.every(p => p.processedAt && p.outW > 0))
+                && !document.getElementById('work-progress')?.classList.contains('on')
+                && !document.querySelector('.preview-busy:not([hidden])'); }""", timeout=150)
+        if not imp_done:
+            print("  import done diag:", page.evaluate("""() => { const d = window.__ds.state.doc; const el = document.getElementById('work-progress');
+                return {pages: d ? d.pages.map(p => ({pr: !!p.processedAt, w: p.outW||0})) : null, card: el ? el.className : null,
+                        title: el?.querySelector('.wp-title')?.textContent, sub: el?.querySelector('.wp-sub')?.textContent,
+                        pending: window.__ds.state.view}; }"""))
+        check(imp_done, "3-page import finishes and hides the progress card")
 
         browser.close()
 

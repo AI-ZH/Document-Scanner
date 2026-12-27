@@ -10,6 +10,7 @@ import {
   rasterToCanvas,
 } from './core/util.js';
 import { FILTERS, fullQuad } from './cv/pipeline.js';
+import { ORIENT_APPLY_CONFIDENCE } from './cv/orient.js';
 import { PAPER_SIZES } from './cv/geometry.js';
 import {
   createPageFromPhoto, detectPageCorners, processStoredPage, processStoredPageQuick, drawToCanvas,
@@ -1034,6 +1035,91 @@ const pendingRuns = new Map();    // docId -> { promise, listeners:Set }
 const bgStats = { total: 0, done: 0 };
 let reprocessIdleWaiters = [];
 
+/* Determinate progress card for multi-page work (imports, batch operations,
+   orientation re-detection): page count, fill bar, elapsed time and an ETA
+   estimated from the per-page pace observed so far. Lives outside #app so
+   view re-renders never tear it down. */
+const workProgress = {
+  active: false, sessions: 0, kind: 'process', total: 0, done: 0,
+  startTs: 0, lastTs: 0, samples: [], tickTimer: 0,
+};
+
+function workProgressEl() {
+  let el = document.getElementById('work-progress');
+  if (el) return el;
+  el = document.createElement('div');
+  el.id = 'work-progress';
+  el.className = 'work-progress';
+  el.setAttribute('role', 'progressbar');
+  el.setAttribute('aria-valuemin', '0');
+  el.innerHTML = `<div class="wp-head"><span class="spinner"></span><span class="wp-title"></span><b class="wp-pct"></b></div>`
+    + `<div class="wp-bar"><i></i></div><div class="wp-sub"></div>`;
+  document.body.appendChild(el);
+  return el;
+}
+
+function fmtDuration(sec) {
+  sec = Math.max(0, Math.round(sec));
+  if (sec < 60) return t('wpSecs', { s: sec });
+  return t('wpMins', { m: Math.floor(sec / 60), s: sec % 60 });
+}
+
+function renderWorkProgress() {
+  const el = workProgressEl();
+  const wp = workProgress;
+  el.classList.toggle('on', wp.active);
+  if (!wp.active) return;
+  const pct = wp.total > 0 ? Math.min(1, wp.done / wp.total) : 0;
+  const key = wp.kind === 'batch' ? 'wpBatch' : wp.kind === 'orient' ? 'wpOrient' : 'wpProcess';
+  el.querySelector('.wp-title').textContent = t(key, { d: Math.max(1, wp.done), n: wp.total });
+  el.querySelector('.wp-pct').textContent = `${Math.round(pct * 100)}%`;
+  el.querySelector('.wp-bar i').style.width = `${Math.max(3, Math.round(pct * 100))}%`;
+  el.setAttribute('aria-valuemax', String(wp.total));
+  el.setAttribute('aria-valuenow', String(wp.done));
+  const elapsed = (performance.now() - wp.startTs) / 1000;
+  const remaining = wp.total - wp.done;
+  const per = wp.samples.length ? wp.samples.reduce((a, b) => a + b, 0) / wp.samples.length : 0;
+  let etaTxt;
+  if (remaining <= 0 || (per && per * remaining < 1200)) etaTxt = t('wpAlmost');
+  else if (!per) etaTxt = t('wpEtaEstimating');
+  else etaTxt = t('wpEta', { t: fmtDuration((per * remaining) / 1000) });
+  el.querySelector('.wp-sub').textContent = `${t('wpElapsed', { t: fmtDuration(elapsed) })} · ${etaTxt}`;
+}
+
+function beginWorkProgress({ total, kind = 'process' }) {
+  if (!(total > 0)) return;
+  const wp = workProgress;
+  if (wp.active) { wp.total += total; wp.sessions++; renderWorkProgress(); return; }
+  wp.active = true; wp.sessions = 1; wp.kind = kind; wp.total = total; wp.done = 0;
+  wp.startTs = performance.now(); wp.lastTs = wp.startTs; wp.samples = [];
+  renderWorkProgress();
+  wp.tickTimer = setInterval(() => { if (wp.active) renderWorkProgress(); }, 500);
+}
+
+function advanceWorkProgress() {
+  const wp = workProgress;
+  if (!wp.active) return;
+  const now = performance.now();
+  if (wp.done > 0) {
+    wp.samples.push(now - wp.lastTs);
+    if (wp.samples.length > 8) wp.samples.shift();
+  }
+  wp.lastTs = now;
+  wp.done = Math.min(wp.total, wp.done + 1);
+  renderWorkProgress();
+}
+
+function endWorkProgress() {
+  const wp = workProgress;
+  if (!wp.active) return;
+  wp.sessions = Math.max(0, wp.sessions - 1);
+  if (wp.sessions > 0) return; // another run (e.g. an older doc) is still working
+  wp.active = false;
+  clearInterval(wp.tickTimer); wp.tickTimer = 0;
+  wp.done = wp.total;
+  renderWorkProgress();
+}
+
 function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
 const jobKey = (docId, pageId) => `${docId}:${pageId}`;
 
@@ -1044,7 +1130,7 @@ function waitForReprocessIdle() {
 
 function updateBgIndicator() {
   let el = document.getElementById('bg-work-pill');
-  const show = state.view === 'home' && (pendingRuns.size > 0 || reprocessRunning);
+  const show = state.view === 'home' && pendingRuns.size > 0;
   if (!show) {
     if (el) el.remove();
     if (!pendingRuns.size && !reprocessRunning) { bgStats.total = 0; bgStats.done = 0; }
@@ -1061,9 +1147,9 @@ function updateBgIndicator() {
   if (span) span.textContent = bgStats.total > 0 ? t('bgWorking', { d: Math.min(bgStats.done, bgStats.total), n: bgStats.total }) : t('loading');
 }
 
-function scheduleReprocess(doc, page) {
+function scheduleReprocess(doc, page, tracked = false) {
   if (!doc || !page) return;
-  reprocessQueue.set(jobKey(doc.id, page.id), { doc, page });
+  reprocessQueue.set(jobKey(doc.id, page.id), { doc, page, tracked });
   if (!reprocessRunning) runReprocessQueue();
 }
 
@@ -1107,6 +1193,7 @@ async function runReprocessQueue() {
         toast(t('errProcessing', { msg: (e && e.message) || String(e) }));
       } finally {
         activePageJobs.delete(jkey);
+        if (job.tracked) advanceWorkProgress();
       }
       if (state.view === 'editor' && state.doc === job.doc && job.doc.pages.includes(job.page)) {
         syncEditorControls(docPagesCurrent(job.doc));
@@ -1197,6 +1284,8 @@ function processPending(doc, opts = {}) {
   if (opts.onProgress) listeners.add(opts.onProgress);
   const initialPending = doc.pages.filter((p) => !p.processedAt || !p.outW).length;
   bgStats.total += initialPending;
+  const beganProgress = initialPending > 0;
+  if (beganProgress) beginWorkProgress({ total: initialPending, kind: 'process' });
   setReprocessing(true);
 
   const entry = { listeners, promise: null };
@@ -1230,6 +1319,7 @@ function processPending(doc, opts = {}) {
         if (ok) {
           didAny = true;
           bgStats.done++;
+          advanceWorkProgress();
           for (const fn of listeners) { try { fn({ done: bgStats.done, total: Math.max(bgStats.total, bgStats.done) }); } catch { /* ignore */ } }
         }
         if (state.view === 'editor' && state.doc === doc) {
@@ -1240,6 +1330,7 @@ function processPending(doc, opts = {}) {
       }
     } finally {
       pendingRuns.delete(doc.id);
+      if (beganProgress) endWorkProgress();
       setReprocessing(reprocessRunning || pendingRuns.size > 0);
       if (state.view === 'home') {
         // Refresh covers/counts on home without clobbering an active search input.
@@ -1625,8 +1716,9 @@ async function applyBatch(doc, indices, kind) {
       mark(p);
     }
   } else if (kind === 'autocrop-on') {
+    beginWorkProgress({ total: pages.length, kind: 'batch' });
     for (const p of pages) {
-      if (p.origRemoved) { skipped++; continue; }
+      if (p.origRemoved) { skipped++; advanceWorkProgress(); continue; }
       p.autoCrop = true;
       p.cropSuspect = false;
       p.cropGuardReasons = [];
@@ -1651,7 +1743,9 @@ async function applyBatch(doc, indices, kind) {
         }
       }
       mark(p);
+      advanceWorkProgress();
     }
+    endWorkProgress();
   } else if (kind === 'textcrop-off' || kind === 'textcrop-on') {
     const on = kind === 'textcrop-on';
     for (const p of pages) { p.textCrop = on; mark(p); }
@@ -1666,24 +1760,35 @@ async function applyBatch(doc, indices, kind) {
   } else if (kind === 'paper') {
     for (const p of pages) { p.paper = cur.paper ?? 'auto'; mark(p); }
   } else if (kind === 'orient') {
+    let unsure = 0;
+    beginWorkProgress({ total: pages.length, kind: 'orient' });
     for (const p of pages) {
-      if (p.origRemoved) { skipped++; continue; }
+      if (p.origRemoved) { skipped++; advanceWorkProgress(); continue; }
       let ori = null;
       try { ori = await detectStoredPageOrientation(doc, p); } catch (e) { console.warn('[batch orient]', e); }
-      if (!ori) { skipped++; continue; }
+      if (!ori) { skipped++; advanceWorkProgress(); continue; }
       p.autoOrient = true;
+      p.orientConfidence = Math.round((ori.confidence || 0) * 100) / 100;
       if (ori.turns) {
         p.rotation = (((p.rotation || 0) + ori.turns) % 4 + 4) % 4;
         p.autoTurns = (((p.autoTurns || 0) + ori.turns) % 4 + 4) % 4;
         turned++;
         mark(p);
+      } else if ((ori.confidence || 0) < ORIENT_APPLY_CONFIDENCE) {
+        unsure++;
       }
+      advanceWorkProgress();
     }
+    endWorkProgress();
     try { await store.putDoc(doc); } catch (e) { console.warn(e); }
-    toast(t('batchOrientDone', { n: pages.length - skipped, m: turned }) + (skipped ? ` · ${t('batchSkippedNoOrig', { n: skipped })}` : ''));
+    toast(t('batchOrientDone', { n: pages.length - skipped, m: turned })
+      + (unsure ? ` · ${t('batchOrientUnsure', { n: unsure })}` : '')
+      + (skipped ? ` · ${t('batchSkippedNoOrig', { n: skipped })}` : ''));
     if (turned) {
-      for (const p of pages) if (targets.has(p)) scheduleReprocess(doc, p);
+      beginWorkProgress({ total: targets.size, kind: 'batch' });
+      for (const p of pages) if (targets.has(p)) scheduleReprocess(doc, p, true);
       await waitForReprocessIdle();
+      endWorkProgress();
       if (state.view === 'editor' && state.doc === doc) refreshEditor();
     } else if (state.view === 'editor' && state.doc === doc) {
       syncEditorControls(doc.pages[state.pageIndex]);
@@ -1697,9 +1802,10 @@ async function applyBatch(doc, indices, kind) {
     toast(skipped ? t('batchSkippedNoOrig', { n: skipped }) : t('batchNoChange'));
     return;
   }
-  for (const p of list) scheduleReprocess(doc, p);
-  toast(t('batchRunning', { i: 1, n: list.length }));
+  beginWorkProgress({ total: list.length, kind: 'batch' });
+  for (const p of list) scheduleReprocess(doc, p, true);
   await waitForReprocessIdle();
+  endWorkProgress();
   toast(t('batchDone', { n: list.length }) + (skipped ? ` · ${t('batchSkippedNoOrig', { n: skipped })}` : ''));
   if (state.view === 'editor' && state.doc === doc) refreshEditor();
 }
@@ -2659,17 +2765,23 @@ async function onAppClick(e) {
           return;
         }
         setReprocessing(false);
-        page.autoOrient = true;
+        page.orientConfidence = Math.round((ori.confidence || 0) * 100) / 100;
         if (ori.turns) {
+          page.autoOrient = true;
           page.rotation = (((page.rotation || 0) + ori.turns) % 4 + 4) % 4;
           page.autoTurns = (((page.autoTurns || 0) + ori.turns) % 4 + 4) % 4;
           try { await store.putDoc(doc); } catch (e2) { console.warn(e2); }
           reprocessCurrent();
           toast(t('autoOrientApplied'));
-        } else {
+        } else if ((ori.confidence || 0) >= ORIENT_APPLY_CONFIDENCE) {
+          page.autoOrient = true;
           try { await store.putDoc(doc); } catch (e2) { console.warn(e2); }
           syncEditorControls(page);
           toast(t('autoOrientUpright'));
+        } else {
+          // Low confidence: never claim the page is already upright.
+          try { await store.putDoc(doc); } catch (e2) { console.warn(e2); }
+          toast(t('autoOrientUncertain'), { duration: 3600 });
         }
       }
       return;

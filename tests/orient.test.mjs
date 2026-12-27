@@ -93,3 +93,54 @@ test('detectOrientation: tolerance to a slightly skewed page', () => {
   const res = detectOrientation(skew);
   assert.equal(res.turns, 0, `skewed upright page should stay as is: ${JSON.stringify(res)}`);
 });
+
+/** Draw a ruled report/table page (centred title, info rows, a bordered table
+ *  with left-aligned rows and a footer) — mirrors real lab-report scans where
+ *  table rules and numeric columns confuse naive projection methods. */
+function makeReportPage({ w = 620, h = 900 } = {}) {
+  const r = createRaster(w, h, 252, 252, 252);
+  const ink = (x0, y0, bw, bh) => fillRect(r, Math.round(x0), Math.round(y0), Math.round(bw), Math.round(bh), 30);
+  // centred two-line title
+  ink(w * 0.22, h * 0.045, w * 0.56, 16);
+  ink(w * 0.30, h * 0.085, w * 0.40, 15);
+  // info rows: label:value groups in four columns, varying right edge
+  const colX = [0.06, 0.30, 0.56, 0.78];
+  for (let i = 0; i < 4; i++) {
+    const y = h * (0.175 + i * 0.032);
+    [0.11, 0.10 + (i % 2) * 0.02, 0.10, 0.08 + (i % 3) * 0.025].forEach((fw, c) => {
+      ink(w * colX[c], y, w * fw, 9);
+      ink(w * colX[c] + w * fw * 0.35, y + 12, w * fw * 0.5, 8);
+    });
+  }
+  // table: top rule, header row, rule, 10 body rows, rule
+  const tbTop = h * 0.30, tbl = h * 0.25;
+  ink(w * 0.055, tbTop, w * 0.89, 2.5);
+  ink(w * 0.055, tbTop + 10, w * 0.14, 10); ink(w * 0.22, tbTop + 10, w * 0.20, 10);
+  ink(w * 0.48, tbTop + 10, w * 0.08, 10); ink(w * 0.72, tbTop + 10, w * 0.16, 10);
+  ink(w * 0.055, tbTop + 30, w * 0.89, 2.5);
+  for (let i = 0; i < 10; i++) {
+    const y = tbTop + 42 + i * tbl / 10;
+    ink(w * 0.065, y, w * 0.03, 9);                       // row number, left margin
+    ink(w * 0.14, y, w * 0.06, 9);                        // code
+    ink(w * 0.23, y, w * (0.10 + (i % 4) * 0.028), 9);    // item name, ragged right
+    ink(w * 0.50, y, w * 0.035, 9);                       // result digit
+    ink(w * 0.66, y, w * (0.05 + (i % 3) * 0.015), 9);    // range
+    ink(w * 0.80, y, w * 0.10, 9);                        // method text
+  }
+  ink(w * 0.055, tbTop + 42 + 10 * tbl / 10 + 4, w * 0.89, 2.5);
+  // footer note, left aligned
+  ink(w * 0.06, h * 0.93, w * 0.58, 10);
+  ink(w * 0.06, h * 0.955, w * 0.42, 9);
+  return r;
+}
+
+test('detectOrientation: ruled report/table page is recognised in all 4 orientations', () => {
+  const base = makeReportPage();
+  for (let k = 0; k < 4; k++) {
+    const img = k === 0 ? base : rotate90(base, k);
+    const expected = (4 - k) % 4;
+    const res = detectOrientation(img);
+    assert.equal(res.turns, expected, `report rotated ${k * 90}°: expected ${expected}, got ${JSON.stringify(res)}`);
+    assert.ok(res.confidence >= ORIENT_APPLY_CONFIDENCE, `confidence ${res.confidence} too low for ${k * 90}°`);
+  }
+});

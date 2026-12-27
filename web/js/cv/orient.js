@@ -8,17 +8,19 @@
  * How it works
  *  1. Adaptive-ink binarize a ≤720 px grayscale copy (same local-mean idea as
  *     deskew.js, so shadows and lighting gradients do not register as ink).
- *  2. Text-line axis: a page whose text runs horizontally has a very spiky
- *     row-projection profile; a 90°-rotated page has the same pattern on its
- *     column projection. Compare the normalised variances of both profiles
- *     (ratio ≥ 1.45 wins; otherwise "unsure").
+ *  2. Ruled lines (table borders, underlines, page frames) are stripped, then
+ *     the text-line axis is found by directional closing: dilating along the
+ *     candidate line direction merges characters into lines so the
+ *     perpendicular profile shows clean gaps between lines; the wrong axis
+ *     leaves no gaps. The gap-fraction ratio picks horizontal vs vertical
+ *     (ratio ≥ 1.8 wins; otherwise "unsure").
  *  3. 0° vs 180° (or 90° vs 270°): left-aligned body text has a straight left
  *     margin and a ragged right margin. We measure each text line's left /
  *     right edge, subtract a robust linear fit along the line axis (so a
  *     mildly skewed / perspective-residual page still reads as straight) and
  *     compare the residual spreads (IQR). Strong asymmetry decides the
- *     direction. Centred or fully-ruled pages give no signal → we return 0
- *     turns rather than risk flipping a page the wrong way.
+ *     direction. Centred, symmetric-table or fully-ruled pages give no signal
+ *     → we return 0 turns rather than risk flipping a page the wrong way.
  *
  * @returns {{turns:number, confidence:number, axis:'h'|'v'|null, ratio:number}}
  *          `turns` is the number of clockwise 90° steps to apply to make the
@@ -28,9 +30,10 @@
 import { toGray, resizeGray } from './image.js';
 
 const MAX_SIDE = 720;
-const AXIS_RATIO = 1.45;   // row/column line-strength ratio needed to pick an axis
-const MARGIN_ASYMMETRY = 0.42;
-const MIN_MARGIN_DIFF_FRAC = 0.018; // of preview width
+const AXIS_RATIO = 1.8;    // gap-fraction ratio needed to pick a text-line axis
+const MIN_AXIS_GAP = 0.12; // minimum inter-line gap fraction for a valid axis
+const MARGIN_ASYMMETRY = 0.36;
+const MIN_MARGIN_DIFF_FRAC = 0.008; // of preview width
 const APPLY_CONFIDENCE = 0.5;
 
 function pct(sorted, q) {
@@ -85,6 +88,98 @@ function binarize(gray, w, h) {
     }
   }
   return { ink, count };
+}
+
+/** Strip long ruled lines (table borders, underlines, page frames): any run
+ *  of ink covering ≥ 50 % of a row or column is erased, so the axis and margin
+ *  analysis below sees text lines instead of borders. */
+function stripRules(ink, w, h) {
+  const out = Uint8Array.from(ink);
+  const minRunH = Math.max(24, Math.round(w * 0.5));
+  for (let y = 0; y < h; y++) {
+    const row = y * w;
+    let runStart = -1;
+    for (let x = 0; x <= w; x++) {
+      const on = x < w && out[row + x];
+      if (on) { if (runStart < 0) runStart = x; }
+      else if (runStart >= 0) {
+        if (x - runStart >= minRunH) out.fill(0, row + runStart, row + x);
+        runStart = -1;
+      }
+    }
+  }
+  const minRunV = Math.max(24, Math.round(h * 0.5));
+  for (let x = 0; x < w; x++) {
+    let runStart = -1;
+    for (let y = 0; y <= h; y++) {
+      const on = y < h && out[y * w + x];
+      if (on) { if (runStart < 0) runStart = y; }
+      else if (runStart >= 0) {
+        if (y - runStart >= minRunV) { for (let yy = runStart; yy < y; yy++) out[yy * w + x] = 0; }
+        runStart = -1;
+      }
+    }
+  }
+  return out;
+}
+
+/** Share of rows with (almost) no coverage inside the covered span. */
+function gapFraction(profile) {
+  let mx = 0;
+  for (let i = 0; i < profile.length; i++) if (profile[i] > mx) mx = profile[i];
+  if (mx <= 0) return 0;
+  const thr = mx * 0.10;
+  let first = -1, last = -1, on = 0;
+  for (let i = 0; i < profile.length; i++) {
+    if (profile[i] > thr) { if (first < 0) first = i; last = i; on++; }
+  }
+  if (first < 0 || last <= first) return 0;
+  return 1 - on / (last - first + 1);
+}
+
+/**
+ * Directional closing: dilate along the candidate text-line direction so
+ * characters merge into lines; the perpendicular profile then shows clean
+ * gaps between lines. Returns the gap fraction for the horizontal-line
+ * (gh) and vertical-line (gv) hypotheses.
+ */
+function axisGapScores(ink, w, h) {
+  const rx = Math.max(2, Math.round(w * 0.045));
+  const ry = Math.max(2, Math.round(h * 0.045));
+  const rowCov = new Int32Array(h);
+  const diffW = new Int32Array(w + 1);
+  for (let y = 0; y < h; y++) {
+    diffW.fill(0);
+    const row = y * w;
+    for (let x = 0; x < w; x++) {
+      if (ink[row + x]) {
+        const a = x - rx < 0 ? 0 : x - rx;
+        const b = x + rx + 1 > w ? w : x + rx + 1;
+        diffW[a]++; diffW[b]--;
+      }
+    }
+    let cover = 0, cnt = 0;
+    for (let x = 0; x < w; x++) { cover += diffW[x]; if (cover > 0) cnt++; }
+    rowCov[y] = cnt;
+  }
+  const colCov = new Int32Array(w);
+  const diffH = new Int32Array(h + 1);
+  for (let x = 0; x < w; x++) {
+    diffH.fill(0);
+    let any = false;
+    for (let y = 0; y < h; y++) {
+      if (ink[y * w + x]) {
+        const a = y - ry < 0 ? 0 : y - ry;
+        const b = y + ry + 1 > h ? h : y + ry + 1;
+        diffH[a]++; diffH[b]--; any = true;
+      }
+    }
+    if (!any) continue;
+    let cover = 0, cnt = 0;
+    for (let y = 0; y < h; y++) { cover += diffH[y]; if (cover > 0) cnt++; }
+    colCov[x] = cnt;
+  }
+  return { gh: gapFraction(rowCov), gv: gapFraction(colCov) };
 }
 
 function rotateInkCW(ink, w, h, turns) {
@@ -220,10 +315,10 @@ function decideMargin(cue) {
   const diff = rs - ls;
   const minDiff = Math.max(MIN_MARGIN_DIFF_FRAC * w, 3);
   if (asym >= MARGIN_ASYMMETRY && diff >= minDiff) {
-    return { dir: 1, strength: Math.min(1, asym / 0.75) * Math.min(1, diff / (0.04 * w)) };
+    return { dir: 1, strength: Math.min(1, asym / 0.7) * Math.min(1, diff / (0.02 * w)) };
   }
   if (asym <= -MARGIN_ASYMMETRY && -diff >= minDiff) {
-    return { dir: -1, strength: Math.min(1, -asym / 0.75) * Math.min(1, -diff / (0.04 * w)) };
+    return { dir: -1, strength: Math.min(1, -asym / 0.7) * Math.min(1, -diff / (0.02 * w)) };
   }
   return { dir: 0, strength: 0 };
 }
@@ -248,25 +343,28 @@ export function detectOrientation(raster, opts = {}) {
   const { ink, count } = binarize(gray, w, h);
   if (count < 40 || count / (w * h) < 0.0015) return out0;
 
-  const rowCV = normalisedVariance(rowProfile(ink, w, h));
-  const colCV = normalisedVariance(colProfile(ink, w, h));
-  const ratioH = colCV > 1e-9 ? rowCV / colCV : 99;
-  const ratioV = rowCV > 1e-9 ? colCV / rowCV : 99;
+  const clean = stripRules(ink, w, h);
+  let cleanCount = 0;
+  for (let i = 0; i < clean.length; i++) cleanCount += clean[i];
+  const axisInk = cleanCount >= 40 ? clean : ink;
+  const { gh, gv } = axisGapScores(axisInk, w, h);
+  const ratioH = (gh + 0.01) / (gv + 0.01);
+  const ratioV = (gv + 0.01) / (gh + 0.01);
 
   let base = 0, ratio = 0, view = null;
-  if (ratioH >= AXIS_RATIO) {
+  if (gh >= MIN_AXIS_GAP && gh >= AXIS_RATIO * Math.max(gv, 0.01)) {
     base = 0;
     ratio = ratioH;
-    view = { ink, w, h };
-  } else if (ratioV >= AXIS_RATIO) {
+    view = { ink: axisInk, w, h };
+  } else if (gv >= MIN_AXIS_GAP && gv >= AXIS_RATIO * Math.max(gh, 0.01)) {
     base = 1; // rotate 90° clockwise so the text lines run horizontally
     ratio = ratioV;
-    view = rotateInkCW(ink, w, h, 1);
+    view = rotateInkCW(axisInk, w, h, 1);
   } else {
     return { turns: 0, confidence: 0, axis: null, ratio: Math.max(ratioH, ratioV) };
   }
 
-  const axisConf = Math.min(1, Math.log(ratio) / Math.log(4));
+  const axisConf = Math.min(1, Math.log(ratio) / Math.log(6));
   const cue = marginCue(view.ink, view.w, view.h);
   const { dir, strength } = decideMargin(cue);
   if (!dir) return { turns: 0, confidence: 0, axis: base === 0 ? 'h' : 'v', ratio };

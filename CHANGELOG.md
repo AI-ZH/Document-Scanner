@@ -2,6 +2,56 @@
 
 All notable changes to **Document Scanner** are documented here.
 
+## v2.11.0 — 2026-12-27
+
+Bug-fix release: auto orientation now recognises real lab-report / ruled-table pages, the
+orientation toggle no longer claims "already upright" when it is unsure, and long multi-page jobs
+(imports, batch operations, orientation re-detection) show a determinate progress card with page
+count, fill bar, elapsed time and an estimated time left. Android `versionCode` 20.
+Unit tests: 74 (was 73); E2E checks: 157 (was 148).
+
+### Fixed
+- **Auto orientation failed on real sideways report pages.** On a real lab report photographed
+  sideways, the v2.10 detector scored confidence 0.494 at the 640 px analysis size used by the
+  editor (below the 0.50 threshold), so "Auto orient" answered *"Orientation looks correct — no
+  turn needed"* and left the page sideways. The axis decision relied on a row/column projection
+  variance ratio, which drifts with resolution and breaks down when ruled table lines and
+  vertical column alignment dominate. The detector (`web/js/cv/orient.js`) was rewritten:
+  binarise → **strip ruled lines** (any connected run spanning ≥ 50% of the page width/height:
+  table borders, underlines, frame lines) → decide the text-line axis from the **gutter
+  structure** left after morphological closing along each candidate direction (open gaps between
+  columns; ratio ≥ 1.8 with ≥ 12% gutter fraction) → rotate the clean ink to test each of the
+  four views and compare the left/right edge asymmetry of body-text bands by residual IQR. The
+  exported API (`detectOrientation` → `{turns, confidence, axis, ratio}`,
+  `ORIENT_APPLY_CONFIDENCE`) is unchanged. Verified: synthetic + real sample matrix 24/24 at the
+  720 px import path and 19/24 at 640 px (sideways pages all correct, including the user's
+  report at both sizes; upside-down low-res pages conservatively return 0 instead of guessing),
+  the real report page correct in all 4 orientations at full resolution (15–45 ms per page).
+  New unit test covers a synthetic ruled report/table page (centred title, info rows, bordered
+  table, footer) rotated 0°/90°/180°/270°.
+- **Misleading "already upright" message.** When auto-orient detection is uncertain (low
+  confidence) the editor chip used to toast *"Orientation looks correct — no turn needed"* even
+  for a sideways page. It now leaves the switch off and says *"Could not determine the
+  orientation — rotate manually"*. Batch **Re-detect page orientation** reports how many pages
+  could not be judged instead of counting them as already upright.
+- **Home background pill said "Loading…" during reprocess jobs.** The pill now only tracks
+  multi-page document processing (the new progress card covers batch work everywhere).
+
+### Added
+- **Progress + remaining time for multi-page work.** A floating progress card (`#work-progress`)
+  shows page count (`Processing page d/n`, `Batch processing d/n pages`, `Checking page
+  orientation d/n`), a determinate fill bar with percentage, elapsed time, and an ETA computed
+  from the observed per-page pace (switches to "almost done" under ~1 s). It is driven by:
+  multi-page import / pending-page processing, every batch operation (reprocess phase, orientation
+  detection phase and the corner re-detection loop of batch auto-crop on), and stays visible
+  across page switches; concurrent runs (e.g. an older document still finishing in the
+  background) share one card via session counting so it never gets stuck on screen.
+- E2E additions (9 checks): progress card appears during an 8-page batch with page count, an
+  elapsed/ETA line and a fill width; after ~3 s the page counter, percentage and ETA have
+  advanced (6/8, 75%); it hides itself and the completion toast reports the total; importing
+  3 pages shows per-page progress and hides the card when done. New screenshot
+  `docs/screenshots/mobile-batch-progress.png`.
+
 ## v2.10.0 — 2026-12-27
 
 Feature release: auto page-orientation detection with a switch, batch operations on selected pages

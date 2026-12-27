@@ -995,6 +995,27 @@ h1, h2, h3, h4, p { margin: 0; }
 }
 .bg-work-pill .spinner { width: 14px; height: 14px; }
 
+/* Determinate multi-page progress card (imports, batch ops, orientation) */
+.work-progress {
+  position: fixed; left: 50%; bottom: calc(var(--safe-bottom) + 96px);
+  transform: translateX(-50%) translateY(6px); z-index: 1100;
+  width: min(340px, calc(100vw - 32px)); box-sizing: border-box;
+  display: flex; flex-direction: column; gap: 8px;
+  padding: 11px 14px 12px; border-radius: 16px;
+  background: rgba(15, 23, 42, 0.93); color: #fff;
+  box-shadow: var(--shadow-md); -webkit-backdrop-filter: blur(10px); backdrop-filter: blur(10px);
+  pointer-events: none; opacity: 0; visibility: hidden;
+  transition: opacity 0.2s ease, transform 0.2s ease, visibility 0.2s;
+}
+.work-progress.on { opacity: 1; visibility: visible; transform: translateX(-50%); }
+.wp-head { display: flex; align-items: center; gap: 8px; font-size: 13.5px; font-weight: 600; line-height: 1.25; }
+.wp-head .spinner { width: 14px; height: 14px; border-width: 2px; border-color: rgba(255,255,255,0.35); border-top-color: #fff; }
+.wp-title { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.wp-pct { font-variant-numeric: tabular-nums; font-size: 13px; opacity: 0.95; }
+.wp-bar { height: 5px; border-radius: 99px; background: rgba(255,255,255,0.16); overflow: hidden; }
+.wp-bar i { display: block; height: 100%; width: 3%; border-radius: inherit; background: linear-gradient(90deg, #60a5fa, #a78bfa); transition: width 0.25s ease; }
+.wp-sub { font-size: 11.5px; opacity: 0.78; font-variant-numeric: tabular-nums; }
+
 /* Storage per document + offline OCR in settings */
 .sub-label { display: block; margin-top: 12px; font-size: 12.5px; color: var(--text-2); }
 .doc-storage-list {
